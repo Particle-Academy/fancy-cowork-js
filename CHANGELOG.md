@@ -10,6 +10,10 @@ upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve the third-party checker exit code through checkout cleanup on Windows CI; a failed check can no longer report success.
+
 ### Changed
 
 - **CI: the lab-certificate gate verifies against the lab's rotated key list.**
