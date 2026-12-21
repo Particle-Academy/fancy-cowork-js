@@ -19,8 +19,7 @@ npm install @particle-academy/fancy-cowork
 ## Find it on the Fancy MCP server
 
 The catalog server is `https://ui.particle.academy/mcp` (streamable HTTP, no API
-key; MCP id `fancy-ui`). This package is not yet listed there; it appears once
-the registry carries it. Server-side packages are found with
+key; MCP id `fancy-ui`). This package is listed there. Server-side packages are found with
 `search-backend-packages` (stack `node`).
 
 ## API essentials
