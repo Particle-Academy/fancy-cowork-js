@@ -34,6 +34,12 @@ upgrading.
   `mode` is now `baton`, the default. What to do: check the spelling in your `config`:
   `free`, `ranked` or `baton`, in lower case. If you relied on `control: {}` being free,
   write `{ mode: "free" }`.
+- **BREAKING: an unknown `consent`, `routing` or `control.scope` throws too.** A misspelt
+  `consent: "accept"` admitted people without the subject's consent, and a misspelt
+  `scope: "session"` meant `view`. An absent, `undefined` or `null` value takes the
+  default: `notify`, `server`, `view`. What to do: check the spelling in your `config`:
+  `consent` is `none`, `notify` or `accept`; `routing` is `server` or `direct`; `scope` is
+  `view` or `session`.
 
 ### Added
 

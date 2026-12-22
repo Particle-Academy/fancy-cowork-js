@@ -14,8 +14,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const src = (name) => fileURLToPath(new URL(`../src/${name}`, import.meta.url));
 
 const MUTATIONS = [
-  ["ranked session scope ignored", "engine.ts", 'config.control.mode === "ranked" && config.control.scope === "session";', "false;"],
-  ["ranked scope always session", "engine.ts", 'config.control.mode === "ranked" && config.control.scope === "session";', "true;"],
+  ["ranked session scope ignored", "engine.ts", 'config.control.mode === "ranked" && choice("control.scope", config.control.scope ?? "view") === "session";', "false;"],
+  ["ranked scope always session", "engine.ts", 'config.control.mode === "ranked" && choice("control.scope", config.control.scope ?? "view") === "session";', "true;"],
   ["session scope reads only one view", "engine.ts", "const views = sessionScope ? Object.values(session.last) : [own(session.last, view) ?? {}];", "const views = [session.last[view] ?? {}];"],
   ["membership never refuses", "engine.ts", "if (!own(session.participants, ref) || !(await askMembers(host, ref))) return refuse(REASONS.membership, 403);", ""],
   ["unbound authorize allows", "engine.ts", "if (!host.authorize) return refuse(REASONS.unconfiguredAuthorize, 403);\n  const abilities", "if (!host.authorize) return next();\n  const abilities"],
@@ -41,7 +41,7 @@ const MUTATIONS = [
   ["rate window inclusive", "engine.ts", "times.filter((t) => t > now - windowMs)", "times.filter((t) => t >= now - windowMs)"],
   ["visit rate unchecked", "engine.ts", 'if (intent.kind === "visit" && within(mine.visit, ctx.now, 1000) >= rate.visitsPerSecond) return refuse(REASONS.rate, 429);', ""],
   ["holder who leaves keeps the view", "engine.ts", "if (control.holder === ref) {", "if (false) {"],
-  ["consent accept ignored on join", "engine.ts", 'if (config.consent === "accept" && !state.consented && input.from !== subjectOf(state, config)) {\n    return refused(state, refuse(REASONS.consentPending, 403));\n  }\n  if (Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));\n  const next = clone(state);\n  next.participants', 'if (Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));\n  const next = clone(state);\n  next.participants'],
+  ["consent accept ignored on join", "engine.ts", 'if (choice("consent", config.consent) === "accept" && !state.consented && input.from !== subjectOf(state, config)) {\n    return refused(state, refuse(REASONS.consentPending, 403));\n  }\n  if (Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));\n  const next = clone(state);\n  next.participants', 'if (Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));\n  const next = clone(state);\n  next.participants'],
   ["not-live session accepts intents", "engine.ts", 'if (state.state !== "live") return refuse(REASONS.notLive, 409);', ""],
   ["ended session accepts consent", "engine.ts", 'if (state.state === "ended") return refused(state, refuse(REASONS.ended, 410));\n  if (input.from !== subjectOf', "if (input.from !== subjectOf"],
   ["sender taken from the body", "server.ts", "from: who.ref,\n            ...(b.to", "from: ((b as Record<string, unknown>).from as string) ?? who.ref,\n            ...(b.to"],
@@ -116,7 +116,14 @@ const MUTATIONS = [
   ["broadcast failure silent", "server.ts", "        console.warn(", "        void ("],
   ["any private channel signed", "pusher.ts", "isValidRef(name.slice(PARTICIPANT.length)) :", "true :"],
   ["colon signed beside member data", "pusher.ts", "name.startsWith(PARTICIPANT) && !withData ?", "name.startsWith(PARTICIPANT) ?"],
-  ["control mode unchecked", "engine.ts", "if (!CONTROL_MODES.includes(mode)) throw", "if (false) throw"],
+  ["control mode unchecked", "engine.ts", 'choice("control.mode", control.mode ?? "baton")', '(control.mode ?? "baton")'],
+  ["control scope unchecked", "engine.ts", '  choice("control.scope", control.scope ?? "view");\n', ""],
+  ["consent unchecked", "engine.ts", 'choice("consent", input.consent ?? DEFAULT_CONFIG.consent)', "input.consent ?? DEFAULT_CONFIG.consent"],
+  ["routing unchecked", "engine.ts", 'choice("routing", input.routing ?? DEFAULT_CONFIG.routing)', "input.routing ?? DEFAULT_CONFIG.routing"],
+  ["null consent kept", "engine.ts", "input.consent ?? DEFAULT_CONFIG.consent", "input.consent === undefined ? DEFAULT_CONFIG.consent : input.consent"],
+  ["engine trusts an unresolved consent", "engine.ts", 'choice("consent", config.consent) === "accept"', 'config.consent === "accept"'],
+  ["engine trusts an unresolved mode", "engine.ts", 'choice("control.mode", config.control.mode);', "config.control.mode;"],
+  ["engine trusts an unresolved scope", "engine.ts", 'choice("control.scope", config.control.scope ?? "view") ===', "config.control.scope ==="],
   ["missing control mode is free", "engine.ts", 'control.mode ?? "baton"', 'control.mode ?? "free"'],
 ];
 

@@ -473,6 +473,53 @@ describe("a control mode nobody knows", () => {
   });
 });
 
+describe("a consent, routing or scope nobody knows", () => {
+  const input = (config: unknown) => config as SessionConfigInput;
+  const typos: Array<[string, unknown]> = [
+    ["consent", { consent: "Accept" }],
+    ["consent", { consent: "" }],
+    ["consent", { consent: true }],
+    ["consent", { consent: ["accept"] }],
+    ["routing", { routing: "Server" }],
+    ["routing", { routing: 1 }],
+    ["control.scope", { control: { mode: "ranked", scope: "Session" } }],
+    ["control.scope", { control: { mode: "ranked", scope: "" } }],
+    ["control.scope", { control: { mode: "baton", scope: "all" } }],
+  ];
+
+  it("is an error that names the setting", () => {
+    for (const [name, config] of typos) expect(() => resolveConfig(input(config))).toThrow(`\`${name}\``);
+  });
+
+  it("admits nobody on the server", async () => {
+    for (const [, config] of typos) {
+      const h = host({ config: () => input(config) });
+      expect(await h.app.start(A)).toEqual({ status: 500, body: { reason: "cowork.host.error" } });
+      expect(await h.store.count()).toBe(0);
+    }
+  });
+
+  it("keeps its default when absent, undefined or null", () => {
+    for (const none of [{}, { consent: undefined, routing: undefined }, { consent: null, routing: null }]) {
+      expect(resolveConfig(input(none))).toMatchObject({ consent: "notify", routing: "server" });
+    }
+    for (const control of [{ mode: "ranked" }, { mode: "ranked", scope: undefined }, { mode: "ranked", scope: null }]) {
+      expect(rankedSummary(state(), resolveConfig(input({ control })))!.scope).toBe("view");
+    }
+    for (const consent of ["none", "notify", "accept"] as const) expect(resolveConfig({ consent }).consent).toBe(consent);
+    for (const routing of ["server", "direct"] as const) expect(resolveConfig({ routing }).routing).toBe(routing);
+    for (const scope of ["view", "session"] as const) expect(resolveConfig({ control: { mode: "ranked", scope } }).control).toEqual({ mode: "ranked", scope });
+  });
+
+  it("refuses in the engine too, for a config that never went through resolveConfig", async () => {
+    const using = (config: object) => ({ ...engineHost(), config: { ...resolveConfig(), ...config } }) as unknown as EngineHost;
+    await expect(evaluateJoin(using({ consent: "Accept" }), state(), { from: "c", now: 1 })).rejects.toThrow(TypeError);
+    await expect(evaluateActivate(using({ consent: "Accept" }), state("requested"), { from: "c", now: 1 })).rejects.toThrow(TypeError);
+    const scroll = { from: "b", now: 1, envelope: { view: "a", revision: 0 }, intent: { kind: "scroll", y: 1 } as Intent };
+    await expect(evaluateIntent(using({ control: { mode: "ranked", scope: "Session" } }), state(), scroll)).rejects.toThrow(TypeError);
+  });
+});
+
 it("exports what the documentation names", () => {
   expect(cowork).toHaveProperty("PublishError");
 });

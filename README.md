@@ -111,8 +111,9 @@ example a signed guest token you issued); there is no guest concept here.
 | `maxParticipants` | | 16 |
 
 Every limit is configurable. `rank` may be a map or a function of the ref. A `control`
-without a `mode` is `baton`; a `mode` that is none of the three throws, so the server
-answers `500 cowork.host.error` rather than run with no control at all.
+without a `mode` is `baton`. A `consent`, `routing`, `control.mode` or `control.scope` that
+is none of its values throws, so the server answers `500 cowork.host.error` rather than
+run with a weaker rule than you meant.
 
 `size.appBytes` measures an `app` payload and `size.intentBytes` everything else in the
 intent. A participant's `route` is kept up to 2048 characters; a longer one, or one that

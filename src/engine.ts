@@ -90,27 +90,35 @@ export const DEFAULT_CONFIG: SessionConfig = {
   maxParticipants: 16,
 };
 
-const CONTROL_MODES: readonly unknown[] = ["free", "ranked", "baton"];
+const CHOICES = {
+  consent: ["none", "notify", "accept"],
+  routing: ["server", "direct"],
+  "control.mode": ["free", "ranked", "baton"],
+  "control.scope": ["view", "session"],
+} as const;
 
-/** The control mode, checked: a mode nobody knows must never read as free control. */
-function controlMode(control: unknown): ControlConfig["mode"] {
-  const mode = isRecord(control) ? control.mode : control;
-  if (!CONTROL_MODES.includes(mode)) throw new TypeError('cowork config: `control.mode` must be "free", "ranked" or "baton".');
-  return mode as ControlConfig["mode"];
+/** One setting, checked: a value nobody knows throws, because a misspelt rule must never read as a weaker one. */
+function choice<K extends keyof typeof CHOICES>(name: K, value: unknown): (typeof CHOICES)[K][number] {
+  const known: readonly unknown[] = CHOICES[name];
+  if (!known.includes(value)) throw new TypeError(`cowork config: \`${name}\` must be one of ${known.join(", ")}.`);
+  return value as (typeof CHOICES)[K][number];
 }
 
-/** `control` with its mode checked. No control, or one without a mode, is baton: the default. */
+/** `control` with its mode and scope checked. No control, or one without a mode, is baton: the default. */
 function resolveControl(control: unknown): ControlConfig {
   if (control === undefined || control === null) return DEFAULT_CONFIG.control;
   if (!isRecord(control)) throw new TypeError("cowork config: `control` must be an object.");
-  return { ...control, mode: controlMode({ mode: control.mode ?? "baton" }) } as ControlConfig;
+  choice("control.scope", control.scope ?? "view");
+  return { ...control, mode: choice("control.mode", control.mode ?? "baton") } as ControlConfig;
 }
 
-/** Fill a host's partial config from the defaults. Every limit stays configurable. Throws on an unknown control mode. */
+/** Fill a host's partial config from the defaults. Every limit stays configurable. Throws on an unknown consent, routing, control mode or scope. */
 export function resolveConfig(input: SessionConfigInput = {}): SessionConfig {
   return {
     ...DEFAULT_CONFIG,
     ...input,
+    consent: choice("consent", input.consent ?? DEFAULT_CONFIG.consent),
+    routing: choice("routing", input.routing ?? DEFAULT_CONFIG.routing),
     control: resolveControl(input.control),
     limits: { ...DEFAULT_CONFIG.limits, ...(input.limits ?? {}) },
     rate: { ...DEFAULT_CONFIG.rate, ...(input.rate ?? {}) },
@@ -459,7 +467,7 @@ export function rankedSummary(state: SessionState, config: SessionConfig): Ranke
 
 const control: Middleware = (ctx, intent, next) => {
   const { config, session, from } = ctx;
-  const mode = controlMode(config.control);
+  const mode = choice("control.mode", config.control.mode);
   if (intent.kind === "control") {
     if (mode !== "baton") return refuse(REASONS.controlMode, 409);
     const view = ctx.view!;
@@ -476,7 +484,7 @@ const control: Middleware = (ctx, intent, next) => {
     const mine = rankOf(config, from);
     // scope "session": a higher rank's last intent on ANY view counts (mirrored co-work,
     // where each person writes only their own view). Anything else is per view.
-    const sessionScope = config.control.mode === "ranked" && config.control.scope === "session";
+    const sessionScope = config.control.mode === "ranked" && choice("control.scope", config.control.scope ?? "view") === "session";
     const views = sessionScope ? Object.values(session.last) : [own(session.last, view) ?? {}];
     let blockedUntil: number | undefined;
     for (const times of views) {
@@ -746,7 +754,7 @@ export async function evaluateJoin(host: EngineHost, state: SessionState, input:
   if (taken) return refused(state, taken);
   if (own(state.participants, input.from)) return { decision: ALLOW, state, events: [] };
   const config = host.config!;
-  if (config.consent === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
+  if (choice("consent", config.consent) === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
     return refused(state, refuse(REASONS.consentPending, 403));
   }
   if (Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));
@@ -765,7 +773,7 @@ export async function evaluateActivate(host: EngineHost, state: SessionState, in
   const checks = (await membersGate(host, input.from)) ?? (await abilityGate(host, input.from, "activate")) ?? identityGate(state, input);
   if (checks) return refused(state, checks);
   const config = host.config!;
-  if (config.consent === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
+  if (choice("consent", config.consent) === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
     return refused(state, refuse(REASONS.consentPending, 403));
   }
   const joining = !own(state.participants, input.from);
