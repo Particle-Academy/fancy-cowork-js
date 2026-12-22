@@ -63,6 +63,17 @@ upgrading.
   default: `notify`, `server`, `view`. What to do: check the spelling in your `config`:
   `consent` is `none`, `notify` or `accept`; `routing` is `server` or `direct`; `scope` is
   `view` or `session`.
+- **BREAKING: a `subject` that is not text throws** instead of being compared with refs it can
+  never equal. What to do: return a ref, `String(user.id)` for a numeric id. Absent,
+  `undefined` or `null` still means the starter.
+- **BREAKING: a limit that is not a number throws** instead of being no limit at all. This
+  covers every number in `rate` and `size`, `maxParticipants` and `control.idleMs`: each must
+  be finite and 0 or more. `limits`, `rate` and `size` must hold the names they know, `mask`
+  and `viewOnly` lists of text, and `allow` and `deny` lists of rules with known `kinds`. An
+  absent, `undefined` or `null` value is the default. `presence` and the built-in publisher's
+  `timeoutMs` and `port` are checked when you create them. What to do: parse what you read
+  from `process.env`, and check `doctor()`. For a limit you want out of the way, write a
+  large number, not `Infinity`.
 
 ### Added
 
@@ -72,6 +83,7 @@ upgrading.
   each is one `console.error`; before, nothing said why.
 - `doctor()` checks your `config` on a sample session: `config` is `ok`, what is wrong with
   it (then `ok` is false), or `not checked` when it is async or needs a real session.
+- `doctor()` has `warnings`, which do not change `ok`: a store without `withStartLock`.
 - `participantChannel(ref)`, and `channel` in the answer to `start` and `request`.
 
 ### Fixed

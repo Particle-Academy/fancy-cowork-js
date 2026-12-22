@@ -78,6 +78,7 @@ describe("default deny, end to end", () => {
       ok: false,
       unbound: ["identify", "members", "authorize", "config"],
       config: "not checked",
+      warnings: [],
       middleware: [
         "membership",
         "authorize",

@@ -612,6 +612,54 @@ describe("a host that fails", () => {
     expect((await h.app.join(B, id)).status).toBe(500);
   });
 
+  it("reports a number that is no limit, in the answer, to the host and in `doctor()`", async () => {
+    for (const config of [{ rate: { startsPerMinute: NaN } }, { maxParticipants: "abc" }, { consent: "accept", subject: 42 }] as never[]) {
+      const errors: unknown[] = [];
+      const { app } = host({ config: () => config, onError: (error) => errors.push(error) });
+      expect(await app.start(A)).toEqual({ status: 500, body: { reason: "cowork.host.error" } });
+      expect(String(errors[0])).toMatch(/`(rate.startsPerMinute|maxParticipants|subject)` must be/);
+      expect(app.doctor()).toMatchObject({ ok: false, config: (errors[0] as Error).message });
+    }
+  });
+
+  it("refuses presence and publisher numbers that are none, when they are given", () => {
+    for (const value of [NaN, Infinity, -1, "abc"] as number[]) {
+      expect(() => createCowork({ presence: { idleMs: value } })).toThrow("`presence.idleMs` must be a number, 0 or more.");
+      expect(() => createCowork({ presence: { emptyMs: value } })).toThrow("`presence.emptyMs` must be a number, 0 or more.");
+      const publisher = { appId: "1", key: "k", secret: "s", host: "localhost" };
+      expect(() => createPusherPublisher({ ...publisher, timeoutMs: value })).toThrow("`timeoutMs` must be a number, 0 or more.");
+      expect(() => createPusherPublisher({ ...publisher, port: value })).toThrow("`port` must be a number, 0 or more.");
+    }
+  });
+
+  it("takes an undefined presence setting as the default", async () => {
+    const h = host({ presence: { idleMs: undefined, emptyMs: undefined } as never });
+    const id = await live(h);
+    h.tick(120_000);
+    expect((await h.app.heartbeat(B, id)).status).not.toBe(204);
+  });
+
+  it("warns in `doctor()` about a store without `withStartLock`, and stays ok", () => {
+    const { withStartLock: _, ...store } = memoryStore();
+    const report = host({ store }).app.doctor();
+    expect(report.ok).toBe(true);
+    expect(report.warnings).toEqual([expect.stringContaining("withStartLock")]);
+    expect(host().app.doctor().warnings).toEqual([]);
+  });
+
+  it("does not count a refused request as being seen", async () => {
+    let admitted = true;
+    const h = host({ members: (_session, p) => p.ref !== "b" || admitted });
+    const id = await live(h);
+    admitted = false;
+    for (let minute = 0; minute < 3; minute++) {
+      h.tick(60_000);
+      expect((await h.app.heartbeat(A, id)).status).toBe(204);
+      expect((await h.app.heartbeat(B, id)).status).toBe(403);
+    }
+    expect(Object.keys((await h.store.read(id))!.participants)).toEqual(["a"]);
+  });
+
   it("shows in `doctor()`", () => {
     const report = (config: unknown) => host({ config: config as never }).app.doctor();
     expect(report(() => ({}))).toMatchObject({ ok: true, config: "ok" });

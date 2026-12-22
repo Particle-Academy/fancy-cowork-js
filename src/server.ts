@@ -23,6 +23,7 @@ import {
   DEFAULT_PRESENCE,
   expireSession,
   lastSeenOf,
+  numberSetting,
   own,
   sameIdentity,
   touchParticipant,
@@ -101,8 +102,11 @@ export type CoworkOptions<Req = unknown> = {
 export type IntentBody = { intent: Intent; view?: Ref; revision?: number; to?: Ref[]; id?: string; socketId?: string };
 /** What was not delivered, and why. Never the payload; `reason` is the built-in publisher's message, else the error's type. */
 export type BroadcastFailure = { channel: string; event: string; session: string; reason: string };
-/** `config`: `ok`, what is wrong with it, or `not checked` when it cannot answer for a sample session. */
-export type DoctorReport = { ok: boolean; unbound: string[]; config: string; middleware: string[] };
+/**
+ * `config`: `ok`, what is wrong with it, or `not checked` when it cannot answer for a sample
+ * session. `warnings`: what works, but with less protection than it could; `ok` ignores them.
+ */
+export type DoctorReport = { ok: boolean; unbound: string[]; config: string; warnings: string[]; middleware: string[] };
 /** What `prune()` visited and did. `unsupported` when the store cannot list its sessions. */
 export type PruneReport = { checked: number; expired: number; ended: number; unsupported?: true };
 
@@ -181,7 +185,11 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       ? options.middleware([...DEFAULT_MIDDLEWARE])
       : (options.middleware ?? [...DEFAULT_MIDDLEWARE]);
   resolveStack(stack); // an unknown middleware name fails at construction, not at the first intent
-  const presence: PresencePolicy = { ...DEFAULT_PRESENCE, ...(options.presence ?? {}) };
+  const presence: PresencePolicy = {
+    idleMs: numberSetting("presence.idleMs", options.presence?.idleMs, DEFAULT_PRESENCE.idleMs),
+    emptyMs: numberSetting("presence.emptyMs", options.presence?.emptyMs, DEFAULT_PRESENCE.emptyMs),
+    endWhenStarterLeaves: options.presence?.endWhenStarterLeaves ?? DEFAULT_PRESENCE.endWhenStarterLeaves,
+  };
 
   const emit = (events: CoworkEvent[]) => {
     for (const event of events) {
@@ -561,6 +569,9 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         ok: unbound.length === 0 && (config === "ok" || config === "not checked"),
         unbound: [...unbound],
         config,
+        warnings: store.withStartLock
+          ? []
+          : ["Your store has no `withStartLock`: starts by one person that arrive together may pass `rate.startsPerMinute`."],
         middleware: stack.map((entry) => (typeof entry === "string" ? entry : "host")),
       };
     },

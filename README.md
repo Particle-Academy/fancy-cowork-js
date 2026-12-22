@@ -103,7 +103,7 @@ example a signed guest token you issued); there is no guest concept here.
 | Field | Values | Default |
 |---|---|---|
 | `consent` | `none`, `notify` (indicator only), `accept` (subject must accept first) | `notify` |
-| `subject` | the ref whose consent `accept` waits for | the starter |
+| `subject` | the ref whose consent `accept` waits for, as text | the starter |
 | `control` | `{ mode: "free" }`, `{ mode: "ranked", rank, idleMs }`, `{ mode: "baton" }` | `baton` |
 | `routing` | `server`, `direct` | `server` |
 | `limits` | `allow` / `deny` rules, `mask`, `viewOnly` handle globs | empty |
@@ -112,10 +112,14 @@ example a signed guest token you issued); there is no guest concept here.
 | `maxParticipants` | | 16 |
 
 Every limit is configurable. `rank` may be a map or a function of the ref. A `control`
-without a `mode` is `baton`. A `consent`, `routing`, `control.mode` or `control.scope` that
-is none of its values throws, so the server answers `500 cowork.host.error` rather than
-run with a weaker rule than you meant, and `onError` gets the message. `doctor()` checks
-the config on a sample session. `leave` and `heartbeat` work whatever the config says.
+without a `mode` is `baton`. A setting that is not what it must be throws, so the server
+answers `500 cowork.host.error` rather than run with a weaker rule than you meant, and
+`onError` gets the message: an unknown `consent`, `routing`, `control.mode` or
+`control.scope`, a `subject` that is not text, a limit that is not a finite number of 0 or
+more, a `limits`, `rate` or `size` name nobody knows, a rule that is not lists of text.
+`undefined` and `null` are the default, and no value means "no limit": write a large
+number. `doctor()` checks the config on a sample session, and warns about a store without
+`withStartLock`. `leave` and `heartbeat` work whatever the config says.
 
 `size.appBytes` measures an `app` payload and `size.intentBytes` everything else in the
 intent. A participant's `route` is kept up to 2048 characters; a longer one, or one that
@@ -238,7 +242,9 @@ const cowork = createCowork({
 ```
 
 A participant not seen for `idleMs` (no heartbeat, accepted join or accepted intent) is
-removed, with a `PeerLeft` event of reason `expired`. When the starter leaves or expires
+removed, with a `PeerLeft` event of reason `expired`. A refused request does not count as
+being seen, so someone your `members` no longer admits expires even if their browser keeps
+asking (the PHP and Python packages count it). When the starter leaves or expires
 the session ends (`SessionEnded`, reason `starter-left`) unless you set
 `endWhenStarterLeaves: false`; a session empty for `emptyMs` ends too (reason `empty`). The
 policy is applied lazily on every read and write of a session, so nothing needs a

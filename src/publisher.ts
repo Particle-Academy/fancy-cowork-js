@@ -1,5 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 
+import { numberSetting } from "./engine";
+
 /**
  * An OPTIONAL `broadcast` for createCowork: publishes to any Pusher-protocol
  * server's HTTP API (`POST /apps/{app_id}/events`), such as Genie's WebSockets
@@ -90,13 +92,13 @@ export function createPusherPublisher(options: PusherPublisherOptions): PusherPu
     if (typeof value !== "string" || value === "") throw new TypeError(`createPusherPublisher: \`${name}\` is missing.`);
   }
   const scheme = options.scheme ?? "https";
-  const port = options.port ?? (scheme === "https" ? 443 : 80);
+  const port = numberSetting("port", options.port, scheme === "https" ? 443 : 80);
   const base = `${scheme}://${options.host}:${port}`;
   const path = `/apps/${encodeURIComponent(options.appId)}/events`;
   const doFetch = options.fetch ?? globalThis.fetch;
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-  const timeoutMs = options.timeoutMs ?? 5000;
+  const timeoutMs = numberSetting("timeoutMs", options.timeoutMs, 5000);
 
   let tail: Promise<unknown> = Promise.resolve();
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {

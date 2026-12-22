@@ -60,9 +60,10 @@ key; MCP id `fancy-ui`). This package is listed there. Server-side packages are 
   start limit to hold when starts arrive together.
 - **One ref, one identity.** A live participant's `ref` with another `actingFor`
   answers `409 cowork.denied.ref-in-use` on every operation and on channel auth.
-- **A misspelt `consent`, `routing`, `control.mode` or `control.scope` throws**, which
-  the handlers answer as `500 cowork.host.error`. Pass `onError` to hear why, and check
-  `doctor()`.
+- **A setting that is not what it must be throws**, which the handlers answer as
+  `500 cowork.host.error`: a misspelt value or name, a `subject` that is not text, a limit
+  that is not a number (parse what comes from `process.env`). Pass `onError` to hear why, and
+  check `doctor()`. `undefined` and `null` are the default, never "no limit".
 - **A limits rule without `kinds` covers only `visit`, `scroll`, `field`, `focus`, `click`
   and `submit`.** Name `app`, `cursor`, `activity` or `control` to cover those.
 - **Leave before switching account.** A person whose `actingFor` changes while in a session

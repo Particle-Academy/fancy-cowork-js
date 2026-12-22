@@ -23,8 +23,9 @@ browser side is in `@particle-academy/agent-integrations`.
 - `src/store.ts`: `CoworkStore` interface and `memoryStore()`.
 - `src/pusher.ts`: `signPusherAuth` (HMAC-SHA256, Pusher protocol) and `participantChannel`.
   Never sign a name with a colon: a client may send `channel_data` for a private channel.
-- `conformance/cowork-limits-v1.json`: urls, route rules, which kinds a rule covers, and
-  channel names. Byte-identical in the PHP, Node, browser and Python packages.
+- `conformance/cowork-limits-v1.json`: urls, route rules, which kinds a rule covers,
+  channel names, and what a config becomes or why it is refused. Byte-identical in the
+  PHP, Node, browser and Python packages.
 - `conformance/cowork-v1.json`: the shared fixtures. Byte-identical in the PHP repo and
   in agent-integrations; pinned by SHA-256 in `tests/fixtures.ts`.
 - `tests/sabotage.mjs`: breaks one clause at a time; every mutation must be caught.
@@ -51,6 +52,11 @@ browser side is in `@particle-academy/agent-integrations`.
 - **The fixtures decide.** A behaviour change is a fixture change, made in all three
   repos at once with the SHA-256 re-pinned in each. Contract v1 is described in
   `.ai/plans/human-cobrowse-and-chat.md` section 11 of the envelope.
+- **Known divergences from the PHP and Python legs:** string lengths are counted in UTF-16
+  units here and in characters there; a url with U+0085 or U+180E is allowed here and refused
+  there; a refused request does not count as being seen here, so that someone `members` no
+  longer admits expires while their browser keeps asking, and does there; a
+  numeric string is no number here, where PHP casts one for `env()`.
 
 ## Commands
 

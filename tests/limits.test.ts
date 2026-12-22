@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import * as cowork from "../src/index";
-import { createSessionState, evaluateIntent, isSameOriginPath, resolveConfig, type Intent, type SessionConfigInput } from "../src/index";
+import { DEFAULT_CONFIG, createSessionState, evaluateIntent, isSameOriginPath, resolveConfig, type Intent, type SessionConfigInput } from "../src/index";
 import { sha256 } from "./fixtures";
 
 /*
@@ -16,6 +16,7 @@ const CASES = JSON.parse(RAW.toString("utf8")) as {
   rules: Array<{ glob: string; route: string; matches: boolean }>;
   limits: Array<{ name: string; route: string; limits: SessionConfigInput["limits"]; intent: Intent; allowed: boolean }>;
   channels: Array<{ ref: string; channel: string }>;
+  config: Array<{ config: SessionConfigInput; resolved?: object; error?: string }>;
 };
 
 async function decide(route: string, limits: SessionConfigInput["limits"], intent: Intent) {
@@ -28,7 +29,7 @@ async function decide(route: string, limits: SessionConfigInput["limits"], inten
 
 describe("the shared limits cases", () => {
   it("are the pinned file, byte for byte", () => {
-    expect(sha256(RAW)).toBe("1d203e618c2412cf99319f26532fac68ca1a71762f192b74ed6bc8ccc174710d");
+    expect(sha256(RAW)).toBe("81ee61fc2e838de314628113e5d169795b7e932e4984a5c7d117fc8c50675328");
   });
   for (const { url, opens, accepted } of CASES.urls) {
     it(`url ${url}`, async () => {
@@ -54,5 +55,27 @@ describe("the shared limits cases", () => {
   it("channels: every ref has its own name, in the protocol's characters", () => {
     for (const { ref, channel } of CASES.channels) expect(cowork.participantChannel(ref)).toBe(channel);
     expect(new Set(CASES.channels.map((c) => c.channel)).size).toBe(CASES.channels.length);
+  });
+  for (const { config, resolved, error } of CASES.config) {
+    it(`config ${JSON.stringify(config)}`, () => {
+      if (error !== undefined) expect(() => resolveConfig(config)).toThrow(new TypeError(error));
+      else expect(resolveConfig(config)).toMatchObject(resolved!);
+    });
+  }
+  it("config: what JSON cannot hold is no limit either, and undefined is the default", () => {
+    for (const value of [NaN, Infinity, "10", 10n]) {
+      expect(() => resolveConfig({ rate: { intentsPerSecond: value as number } })).toThrow("`rate.intentsPerSecond`");
+      expect(() => resolveConfig({ maxParticipants: value as number })).toThrow("`maxParticipants`");
+    }
+    const none = undefined as never;
+    const config = resolveConfig({
+      subject: none,
+      maxParticipants: none,
+      rate: { intentsPerSecond: none },
+      size: { intentBytes: none },
+      limits: { deny: none, allow: [{ kinds: none, routes: ["/a"] }] },
+      control: { mode: "ranked", idleMs: none },
+    });
+    expect(config).toEqual({ ...DEFAULT_CONFIG, control: { mode: "ranked" }, limits: { ...DEFAULT_CONFIG.limits, allow: [{ routes: ["/a"] }] } });
   });
 });
