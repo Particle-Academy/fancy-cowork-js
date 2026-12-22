@@ -10,6 +10,8 @@ upgrading.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Security
 
 - **BREAKING: a second identity on a live participant's `ref` can no longer act as that
