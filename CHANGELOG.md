@@ -10,8 +10,52 @@ upgrading.
 
 ## [Unreleased]
 
+### Security
+
+- **BREAKING: a second identity on a live participant's `ref` can no longer act as that
+  person.** `leave`, `end`, `follow`, `activate`, `consent` and the session's channel now
+  answer `409 cowork.denied.ref-in-use`, as `join`, intents and `heartbeat` already did.
+  What to do: nothing, if `identify` gives each person the same `ref` and `actingFor` on
+  every request. If yours sends `actingFor` on some routes only, send it on all of them.
+- **Handle and route globs are matched in linear time.** A pattern with several `*` and
+  a long value could keep the process busy for many seconds. The same patterns match the
+  same values. Nothing to do.
+- **BREAKING: the size limits cover everything that is relayed or stored.**
+  - What sits beside an `app` payload counts against `size.intentBytes` (413). What to do:
+    put your data in `payload`, which has its own limit, `size.appBytes`.
+  - `revision` is a whole number, 0 or more, or absent, on every kind of intent (else
+    422). What to do: leave it out where you have none.
+  - A `route` over 2048 characters is stored as `/`. What to do: nothing, unless your
+    paths are that long.
+- **Names every JavaScript object inherits, such as `valueOf`, are no longer taken for
+  participants**, ranks, predicates or middleware. Nothing to do.
+- **BREAKING: an unknown `control.mode` throws** instead of meaning free control; the
+  handlers answer `500 cowork.host.error` and nothing is saved. A `control` without a
+  `mode` is now `baton`, the default. What to do: check the spelling in your `config`:
+  `free`, `ranked` or `baton`, in lower case. If you relied on `control: {}` being free,
+  write `{ mode: "free" }`.
+
+### Added
+
+- `onBroadcastFailed` on `createCowork`, the `BroadcastFailure` type, and `PublishError`,
+  which the built-in publisher now throws (still an `Error`, same messages).
+
 ### Fixed
 
+- **The start limit holds when starts arrive together.** Counting and recording now run
+  under `store.withLock("starts-<hash>")`. What to do: nothing with `memoryStore()`. If
+  you wrote a store, `withLock` must hold for a key that is no session's id; one that
+  locks the session's row keeps working and stays without this protection.
+- **BREAKING: a failed broadcast no longer answers 500 for a change that was saved.** The
+  request succeeds, and the failure goes to `onBroadcastFailed`, or to `console.warn`
+  without one. What to do: if you watched for that 500, pass `onBroadcastFailed`.
+- A `route` that is not text on `start` or `request` is stored as `/` instead of
+  answering 500.
+- `signPusherAuth` signs a participant's own channel for every valid ref, such as
+  `private-cowork.participant.user:1`. Other channels keep the protocol's characters. A
+  reserved name (`__proto__`, `constructor`, `prototype`) is no longer signed.
+- `authorizeChannel` admits a participant whose ref holds a line separator to its own
+  channel.
 - Preserve the third-party checker exit code through checkout cleanup on Windows CI; a failed check can no longer report success.
 
 ### Changed

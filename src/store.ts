@@ -7,11 +7,15 @@ import type { MaybePromise, Ref, SessionState } from "./types";
  * `withLock` must serialise every read-modify-write of ONE session, across
  * every process that serves it. The shipped memory store does that within a
  * process only, which is why it is for tests, demos and single-process hosts.
+ *
+ * The key is a session id, or `starts-<hash>` around counting and recording one
+ * starter's starts. So lock the KEY (an advisory lock, a Redis lock): locking the
+ * session's row holds nothing for a key that has no row.
  */
 export interface CoworkStore {
   read(id: string): MaybePromise<SessionState | null>;
   write(state: SessionState): MaybePromise<void>;
-  withLock<T>(id: string, fn: () => Promise<T>): Promise<T>;
+  withLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
   /** Starts by `ref` with `at > since`, for the per-starter rate limit. */
   countStarts(ref: Ref, since: number): MaybePromise<number>;
   recordStart(ref: Ref, at: number): MaybePromise<void>;

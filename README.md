@@ -86,6 +86,7 @@ Handlers: `start`, `request`, `activate`, `join`, `consent`, `leave`, `end`, `fo
 | `config` | `(session) => Partial<SessionConfig>` | `cowork.unconfigured.config` |
 | `middleware` | list, or `(defaults) => list` | the default stack |
 | `store` | `CoworkStore` | `memoryStore()` (one process) |
+| `onBroadcastFailed` | `({ channel, event, session, reason }) => void` | one `console.warn` per failure |
 
 Abilities asked: `start`, `request`, `activate`, `join`, `end`, `follow`, `drive`,
 `intent:<kind>`, `view:<ref>`. Only `true` or `{ allow: true }` allows.
@@ -109,7 +110,14 @@ example a signed guest token you issued); there is no guest concept here.
 | `size` | `intentBytes` 8192, `appBytes` 16384 | |
 | `maxParticipants` | | 16 |
 
-Every limit is configurable. `rank` may be a map or a function of the ref.
+Every limit is configurable. `rank` may be a map or a function of the ref. A `control`
+without a `mode` is `baton`; a `mode` that is none of the three throws, so the server
+answers `500 cowork.host.error` rather than run with no control at all.
+
+`size.appBytes` measures an `app` payload and `size.intentBytes` everything else in the
+intent. A participant's `route` is kept up to 2048 characters; a longer one, or one that
+is not a same-origin path, becomes `/`. In globs `*` is any run of characters and
+everything else is literal.
 
 ## The pipeline
 
@@ -135,7 +143,10 @@ createCowork({
 
 - **server**: intents are POSTed to the host, the pipeline runs here with a
   server-verified sender, and `broadcast` sends them to the session's presence channel
-  `presence-cowork.session.{id}` (excluding the sender's socket).
+  `presence-cowork.session.{id}` (excluding the sender's socket). The change is saved
+  first, so a `broadcast` that throws does not fail the request: it is handed to
+  `onBroadcastFailed` (never the payload), and a client that missed it catches up on its
+  next `sync`.
 - **direct**: intents travel peer to peer over presence whispers. The pipeline runs at
   the sender and again at every receiver, in the browser (agent-integrations). This
   package still authorises the channel.
@@ -178,8 +189,9 @@ comes from the server), `private-cowork.participant.{ref}` (requests and activat
 (`user:1`). When your own auth runs an admin inside a customer's account, `identify` must
 return the admin's ref with the customer as `actingFor`, never the customer's ref for both.
 A second identity on a live ref (the same `ref` with a different `actingFor`, absent
-counting as a value) is refused `cowork.denied.ref-in-use` 409, on `join`, on every intent
-and on `heartbeat`. Before this check, two browsers sharing one ref silently became one
+counting as a value) is refused `cowork.denied.ref-in-use` 409 on everything done in that
+participant's name: `join`, `activate`, `consent`, `follow`, `leave`, `end`, `heartbeat`,
+every intent and the session's channel. Before this check, two browsers sharing one ref silently became one
 participant: one person shown, each one's writes skipped as its own, nobody ranked above
 anybody. The same person in a second tab (same `ref`, same `actingFor`) is allowed.
 
@@ -221,7 +233,9 @@ the session ends; reach your `app` handler with an oversized or rate-exceeding p
 pipeline, and a peer can forge frames under its own socket. `app` payloads are untrusted
 data for you to validate. In `free` control there is only last-writer-wins. The shipped
 `memoryStore()` serialises per process only; a multi-process host needs a store whose
-`withLock` holds across processes.
+`withLock` holds across processes. Its key is a session id, or `starts-<hash>` while a
+starter's starts are counted, so lock the key itself: a lock on the session's row holds
+nothing when there is no row.
 
 ## License
 

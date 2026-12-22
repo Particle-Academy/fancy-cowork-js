@@ -55,7 +55,14 @@ key; MCP id `fancy-ui`). This package is listed there. Server-side packages are 
   an anonymous visitor is whatever ref your `identify` returns (for example a
   signed guest token you issued).
 - **`memoryStore()` serialises per process only.** A multi-process host needs a
-  store whose `withLock` holds across processes.
+  store whose `withLock` holds across processes, for any key it is given: the
+  start limit locks `starts-<hash>`, which is no session's row.
+- **One ref, one identity.** A live participant's `ref` with another `actingFor`
+  answers `409 cowork.denied.ref-in-use` on every operation and on channel auth.
+- **A `control.mode` that is not `free`, `ranked` or `baton` throws**, which the
+  handlers answer as `500 cowork.host.error`.
+- **A failed `broadcast` does not fail the request**, because the change is already
+  saved. Pass `onBroadcastFailed` to hear of it.
 - **`app` payloads are untrusted data** for you to validate. In `direct` routing,
   enforcement is only as good as each receiver's pipeline.
 - **Not chat.** There are no conversations or messages; the one message-shaped

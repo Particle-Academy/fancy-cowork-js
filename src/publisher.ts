@@ -48,6 +48,9 @@ export const MAX_RETRIES = 2;
 /** ...and never waits more than this in total (ms). */
 export const MAX_RETRY_WAIT_MS = 3000;
 
+/** Why a publish failed, written to be read: no key, secret, URL or payload in it. */
+export class PublishError extends Error {}
+
 const SOCKET_ID = /^\d+\.\d+$/;
 
 /**
@@ -119,7 +122,7 @@ export function createPusherPublisher(options: PusherPublisherOptions): PusherPu
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (e) {
-        throw new Error(`fancy-cowork publisher: publishing \`${event}\` failed: ${(e as Error)?.name ?? "error"}.`);
+        throw new PublishError(`fancy-cowork publisher: publishing \`${event}\` failed: ${(e as Error)?.name ?? "error"}.`);
       }
       if (response.ok) return;
       if (response.status === 429 && attempt < MAX_RETRIES) {
@@ -130,7 +133,7 @@ export function createPusherPublisher(options: PusherPublisherOptions): PusherPu
           continue;
         }
       }
-      throw new Error(`fancy-cowork publisher: publishing \`${event}\` was refused with HTTP ${response.status}.`);
+      throw new PublishError(`fancy-cowork publisher: publishing \`${event}\` was refused with HTTP ${response.status}.`);
     }
   };
 
@@ -139,7 +142,7 @@ export function createPusherPublisher(options: PusherPublisherOptions): PusherPu
       const data = JSON.stringify(payload);
       const bytes = Buffer.byteLength(data, "utf8");
       if (bytes > MAX_DATA_BYTES) {
-        throw new Error(`fancy-cowork publisher: the payload for \`${event}\` is ${bytes} bytes; the protocol limit is ${MAX_DATA_BYTES}.`);
+        throw new PublishError(`fancy-cowork publisher: the payload for \`${event}\` is ${bytes} bytes; the protocol limit is ${MAX_DATA_BYTES}.`);
       }
       const socket = exceptSocketId !== undefined && SOCKET_ID.test(exceptSocketId) ? exceptSocketId : undefined;
       for (let i = 0; i < channels.length; i += MAX_CHANNELS) {

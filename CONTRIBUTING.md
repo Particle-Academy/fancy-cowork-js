@@ -37,7 +37,14 @@ browser side is in `@particle-academy/agent-integrations`.
   `from`.
 - **Only `true` or `{ allow: true }` allows** from a host resolver or middleware; any
   other answer refuses.
-- **Audit events never carry an intent's value or payload.**
+- **Audit events never carry an intent's value or payload.** Nor does a
+  `BroadcastFailure`, nor another library's error text.
+- **Everything done in a participant's name asks `identityGate`** (or `sameIdentity`)
+  before the host's policy is asked.
+- **Look a ref up with `own()`**, never `map[ref]`. The exported functions take a state
+  from any store, where `map["valueOf"]` is always there. The server hardens each read.
+- **Peers' text never reaches a regular expression built at run time.** Globs are
+  matched by hand in linear steps.
 - **The fixtures decide.** A behaviour change is a fixture change, made in all three
   repos at once with the SHA-256 re-pinned in each. Contract v1 is described in
   `.ai/plans/human-cobrowse-and-chat.md` section 11 of the envelope.

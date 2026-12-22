@@ -11,6 +11,7 @@
 import {
   INTENT_KINDS,
   VIEW_KINDS,
+  type ControlConfig,
   type CoworkEvent,
   type Decision,
   type Envelope,
@@ -89,12 +90,28 @@ export const DEFAULT_CONFIG: SessionConfig = {
   maxParticipants: 16,
 };
 
-/** Fill a host's partial config from the defaults. Every limit stays configurable. */
+const CONTROL_MODES: readonly unknown[] = ["free", "ranked", "baton"];
+
+/** The control mode, checked: a mode nobody knows must never read as free control. */
+function controlMode(control: unknown): ControlConfig["mode"] {
+  const mode = isRecord(control) ? control.mode : control;
+  if (!CONTROL_MODES.includes(mode)) throw new TypeError('cowork config: `control.mode` must be "free", "ranked" or "baton".');
+  return mode as ControlConfig["mode"];
+}
+
+/** `control` with its mode checked. No control, or one without a mode, is baton: the default. */
+function resolveControl(control: unknown): ControlConfig {
+  if (control === undefined || control === null) return DEFAULT_CONFIG.control;
+  if (!isRecord(control)) throw new TypeError("cowork config: `control` must be an object.");
+  return { ...control, mode: controlMode({ mode: control.mode ?? "baton" }) } as ControlConfig;
+}
+
+/** Fill a host's partial config from the defaults. Every limit stays configurable. Throws on an unknown control mode. */
 export function resolveConfig(input: SessionConfigInput = {}): SessionConfig {
   return {
     ...DEFAULT_CONFIG,
     ...input,
-    control: input.control ?? DEFAULT_CONFIG.control,
+    control: resolveControl(input.control),
     limits: { ...DEFAULT_CONFIG.limits, ...(input.limits ?? {}) },
     rate: { ...DEFAULT_CONFIG.rate, ...(input.rate ?? {}) },
     size: { ...DEFAULT_CONFIG.size, ...(input.size ?? {}) },
@@ -164,14 +181,30 @@ const isFraction = (v: unknown): v is number => typeof v === "number" && Number.
 const isCoord = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isViewKind = (kind: string): boolean => (VIEW_KINDS as readonly string[]).includes(kind);
 const has = (o: object, key: string) => Object.prototype.hasOwnProperty.call(o, key);
+/** `map[key]` when the map really holds it: on an ordinary object `valueOf` and its like are always "there". */
+const own = <T>(map: Record<string, T> | undefined, key: string): T | undefined => (map !== undefined && has(map, key) ? map[key] : undefined);
+/** The longest route kept for a participant, as for a visit's url. */
+const MAX_ROUTE = 2048;
 
-/** `*` is any run of characters; everything else is literal. Anchored. */
+/**
+ * `*` is any run of characters; everything else is literal. Anchored. Not a regular
+ * expression: the value comes from a peer, and several stars would let a long one hold
+ * the process. Taking the earliest place for each part is enough, and never goes back.
+ */
 export function globMatch(pattern: string, value: string): boolean {
-  const source = pattern
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\/]/g, "\\$&"))
-    .join("[\\s\\S]*");
-  return new RegExp(`^${source}$`).test(value);
+  const parts = pattern.split("*");
+  if (parts.length === 1) return pattern === value;
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  const end = value.length - last.length;
+  if (end < first.length || !value.startsWith(first) || !value.endsWith(last)) return false;
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = value.indexOf(part, at);
+    if (found === -1 || found + part.length > end) return false;
+    at = found + part.length;
+  }
+  return true;
 }
 const anyGlob = (patterns: string[], value: string) => patterns.some((p) => globMatch(p, value));
 
@@ -204,9 +237,12 @@ function nullProto<T>(source: Record<string, T> | undefined): Record<string, T> 
 }
 /**
  * structuredClone (and any store's JSON) returns ordinary objects, so every copy of a
- * session state gets its ref-keyed maps rebuilt null-prototype here.
+ * session state gets its ref-keyed maps rebuilt null-prototype here. Changes the object it
+ * is given, so pass a copy.
+ *
+ * @internal
  */
-function harden(state: SessionState): SessionState {
+export function harden(state: SessionState): SessionState {
   state.participants = nullProto(state.participants);
   state.control = nullProto(state.control);
   const last = dict<Record<Ref, number>>();
@@ -221,7 +257,7 @@ const clone = (value: SessionState): SessionState => harden(structuredClone(valu
 
 /** The baton state of a view: its owner holds it until something says otherwise. */
 export function holderOf(session: SessionState, view: Ref): ViewControl {
-  return session.control[view] ?? { holder: view, requests: [] };
+  return own(session.control, view) ?? { holder: view, requests: [] };
 }
 
 const subjectOf = (session: SessionState, config: SessionConfig): Ref => config.subject ?? session.starter;
@@ -230,6 +266,8 @@ const subjectOf = (session: SessionState, config: SessionConfig): Ref => config.
 // Validation
 // ---------------------------------------------------------------------------
 
+const isRevision = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+
 /** Structural validation of one intent and its envelope. Runs before anything else is asked. */
 export function validIntent(intent: unknown, envelope: Envelope): intent is Intent {
   if (!isRecord(intent) || typeof intent.kind !== "string" || !(INTENT_KINDS as readonly string[]).includes(intent.kind)) return false;
@@ -237,12 +275,12 @@ export function validIntent(intent: unknown, envelope: Envelope): intent is Inte
   if (envelope.to !== undefined && (!Array.isArray(envelope.to) || envelope.to.length > 64 || !envelope.to.every(isRef))) return false;
   if (envelope.view !== undefined && !isRef(envelope.view)) return false;
   const kind = intent.kind as IntentKind;
+  // Relayed as it came, so on every kind it is a whole number or nothing.
+  if (envelope.revision !== undefined && envelope.revision !== null && !isRevision(envelope.revision)) return false;
   if (isViewKind(kind) || kind === "control") {
     if (!isRef(envelope.view)) return false;
   }
-  if (isViewKind(kind)) {
-    if (typeof envelope.revision !== "number" || !Number.isInteger(envelope.revision) || envelope.revision < 0) return false;
-  }
+  if (isViewKind(kind) && !isRevision(envelope.revision)) return false;
   switch (kind) {
     case "visit":
       return typeof intent.url === "string" && intent.url.length >= 1 && intent.url.length <= 2048;
@@ -300,7 +338,7 @@ const membership: Middleware = async (ctx, intent, next) => {
   for (const ref of ctx.envelope.to ?? []) refs.add(ref);
   if (intent.kind === "control" && intent.target !== undefined) refs.add(intent.target);
   for (const ref of refs) {
-    if (!session.participants[ref] || !(await askMembers(host, ref))) return refuse(REASONS.membership, 403);
+    if (!own(session.participants, ref) || !(await askMembers(host, ref))) return refuse(REASONS.membership, 403);
   }
   // One ref, one identity: a sender whose actingFor differs from the participant's is another person.
   if (!sameIdentity(session.participants[ctx.from]!.actingFor, ctx.actingFor)) return refuse(REASONS.refInUse, 409);
@@ -324,6 +362,9 @@ const payloadSize: Middleware = (ctx, intent, next) => {
   const { size } = ctx.config;
   if (intent.kind === "app") {
     if (jsonBytes(intent.payload) > size.appBytes) return refuse(REASONS.size, 413);
+    // The whole intent is relayed, so what sits beside the payload counts too.
+    const { payload: _payload, ...rest } = intent;
+    if (jsonBytes(rest) > size.intentBytes) return refuse(REASONS.size, 413);
   } else if (jsonBytes(intent) > size.intentBytes) return refuse(REASONS.size, 413);
   return next();
 };
@@ -360,7 +401,7 @@ async function ruleMatches(rule: LimitRule, ctx: PipelineContext, intent: Intent
   if (rule.kinds !== undefined && !rule.kinds.includes(intent.kind)) return false;
   if (rule.handles !== undefined && !anyGlob(rule.handles, handle!)) return false;
   if (rule.routes !== undefined) {
-    const route = intent.kind === "visit" ? routeOf(intent.url) : (ctx.session.participants[ctx.view!]?.route ?? "");
+    const route = intent.kind === "visit" ? routeOf(intent.url) : (own(ctx.session.participants, ctx.view!)?.route ?? "");
     if (!anyGlob(rule.routes, route)) return false;
   }
   if (rule.when !== undefined) {
@@ -388,7 +429,7 @@ const limits: Middleware = async (ctx, intent, next) => {
 
 const revision: Middleware = (ctx, intent, next) => {
   if (isViewKind(intent.kind)) {
-    const view = ctx.session.participants[ctx.view!];
+    const view = own(ctx.session.participants, ctx.view!);
     if (view && (ctx.envelope.revision ?? -1) < view.revision) return refuse(REASONS.stale, 409);
   }
   return next();
@@ -397,7 +438,7 @@ const revision: Middleware = (ctx, intent, next) => {
 const rankOf = (config: SessionConfig, ref: Ref): number => {
   if (config.control.mode !== "ranked") return 0;
   const rank = config.control.rank;
-  const value = typeof rank === "function" ? rank(ref) : rank?.[ref];
+  const value = typeof rank === "function" ? rank(ref) : own(rank, ref);
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 };
 
@@ -418,7 +459,7 @@ export function rankedSummary(state: SessionState, config: SessionConfig): Ranke
 
 const control: Middleware = (ctx, intent, next) => {
   const { config, session, from } = ctx;
-  const mode = config.control.mode;
+  const mode = controlMode(config.control);
   if (intent.kind === "control") {
     if (mode !== "baton") return refuse(REASONS.controlMode, 409);
     const view = ctx.view!;
@@ -436,7 +477,7 @@ const control: Middleware = (ctx, intent, next) => {
     // scope "session": a higher rank's last intent on ANY view counts (mirrored co-work,
     // where each person writes only their own view). Anything else is per view.
     const sessionScope = config.control.mode === "ranked" && config.control.scope === "session";
-    const views = sessionScope ? Object.values(session.last) : [session.last[view] ?? {}];
+    const views = sessionScope ? Object.values(session.last) : [own(session.last, view) ?? {}];
     let blockedUntil: number | undefined;
     for (const times of views) {
       for (const [ref, at] of Object.entries(times)) {
@@ -456,7 +497,7 @@ const isCursor = (intent: Intent): boolean => intent.kind === "cursor";
 
 const rateLimit: Middleware = (ctx, intent, next) => {
   const { rate } = ctx.config;
-  const mine = ctx.session.rate[ctx.from] ?? { all: [], visit: [], app: [] };
+  const mine = own(ctx.session.rate, ctx.from) ?? { all: [], visit: [], app: [] };
   if (isCursor(intent)) {
     if (within(mine.cursor ?? [], ctx.now, 1000) >= rate.cursorsPerSecond) return refuse(REASONS.rate, 429);
     return next();
@@ -503,7 +544,7 @@ export const DEFAULTS: Readonly<Record<DefaultMiddlewareName, Middleware>> = Obj
 export function resolveStack(entries: readonly MiddlewareEntry[] = DEFAULT_MIDDLEWARE): Middleware[] {
   return entries.map((entry) => {
     if (typeof entry === "function") return entry;
-    const found = DEFAULTS[entry as DefaultMiddlewareName];
+    const found = own(DEFAULTS, String(entry));
     if (!found) throw new TypeError(`Unknown cowork middleware "${String(entry)}".`);
     return found;
   });
@@ -653,13 +694,16 @@ export type OpInput = {
   route?: string;
 };
 
+/** A route comes from a request body: anything but a same-origin path of a sane length is `/`. */
+const isRoute = (v: unknown): v is string => typeof v === "string" && v.length <= MAX_ROUTE && isSameOriginPath(v);
+
 function participantFrom(input: OpInput): ParticipantState {
   return {
     ref: input.from,
     ...(input.label !== undefined ? { label: input.label } : {}),
     ...(input.attributes !== undefined ? { attributes: input.attributes } : {}),
     ...(input.actingFor !== undefined ? { actingFor: input.actingFor } : {}),
-    route: input.route !== undefined && isSameOriginPath(input.route) ? routeOf(input.route) : "/",
+    route: isRoute(input.route) ? routeOf(input.route) : "/",
     revision: 0,
     follows: null,
     joinedAt: input.now,
@@ -672,6 +716,12 @@ function participantFrom(input: OpInput): ParticipantState {
  * and a person without one on the same ref are two people.
  */
 export const sameIdentity = (a: Ref | undefined | null, b: Ref | undefined | null): boolean => (a ?? null) === (b ?? null);
+
+/** Refuses someone else on a live participant's ref. Every operation done in a participant's name asks this. */
+function identityGate(state: SessionState, input: OpInput): Decision | null {
+  const joined = own(state.participants, input.from);
+  return joined && !sameIdentity(joined.actingFor, input.actingFor) ? refuse(REASONS.refInUse, 409) : null;
+}
 
 const withActor = (input: OpInput) => (input.actingFor !== undefined ? { actingFor: input.actingFor } : {});
 
@@ -691,12 +741,10 @@ async function abilityGate(host: EngineHost, ref: Ref, ability: string): Promise
 export async function evaluateJoin(host: EngineHost, state: SessionState, input: OpInput): Promise<Result> {
   const checks = prelude(host, input.from) ?? sessionGate(state) ?? (await membersGate(host, input.from)) ?? (await abilityGate(host, input.from, "join"));
   if (checks) return refused(state, checks);
-  const existing = state.participants[input.from];
-  if (existing) {
-    // The same person in another tab is already here; anyone else on this ref is refused, never merged.
-    if (!sameIdentity(existing.actingFor, input.actingFor)) return refused(state, refuse(REASONS.refInUse, 409));
-    return { decision: ALLOW, state, events: [] };
-  }
+  // The same person in another tab is already here; anyone else on this ref is refused, never merged.
+  const taken = identityGate(state, input);
+  if (taken) return refused(state, taken);
+  if (own(state.participants, input.from)) return { decision: ALLOW, state, events: [] };
   const config = host.config!;
   if (config.consent === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
     return refused(state, refuse(REASONS.consentPending, 403));
@@ -708,19 +756,19 @@ export async function evaluateJoin(host: EngineHost, state: SessionState, input:
   return { decision: ALLOW, state: next, events: [{ type: "PeerJoined", session: next.id, ref: input.from, ...withActor(input), at: input.now }] };
 }
 
-/** Activate: identity, config, ended, not requested, members, ability, consent, full. */
+/** Activate: identity, config, ended, not requested, members, ability, one identity per ref, consent, full. */
 export async function evaluateActivate(host: EngineHost, state: SessionState, input: OpInput): Promise<Result> {
   const early = prelude(host, input.from);
   if (early) return refused(state, early);
   if (state.state === "ended") return refused(state, refuse(REASONS.ended, 410));
   if (state.state !== "requested") return refused(state, refuse(REASONS.notRequested, 409));
-  const checks = (await membersGate(host, input.from)) ?? (await abilityGate(host, input.from, "activate"));
+  const checks = (await membersGate(host, input.from)) ?? (await abilityGate(host, input.from, "activate")) ?? identityGate(state, input);
   if (checks) return refused(state, checks);
   const config = host.config!;
   if (config.consent === "accept" && !state.consented && input.from !== subjectOf(state, config)) {
     return refused(state, refuse(REASONS.consentPending, 403));
   }
-  const joining = !state.participants[input.from];
+  const joining = !own(state.participants, input.from);
   if (joining && Object.keys(state.participants).length >= config.maxParticipants) return refused(state, refuse(REASONS.full, 409));
   const next = clone(state);
   next.state = "live";
@@ -731,26 +779,28 @@ export async function evaluateActivate(host: EngineHost, state: SessionState, in
   return { decision: ALLOW, state: next, events };
 }
 
-/** Consent: identity, config, ended, the sender is the subject. */
+/** Consent: identity, config, ended, the sender is the subject, one identity per ref. */
 export async function evaluateConsent(host: EngineHost, state: SessionState, input: OpInput): Promise<Result> {
   const early = prelude(host, input.from);
   if (early) return refused(state, early);
   if (state.state === "ended") return refused(state, refuse(REASONS.ended, 410));
   if (input.from !== subjectOf(state, host.config!)) return refused(state, refuse(REASONS.notSubject, 403));
+  const taken = identityGate(state, input);
+  if (taken) return refused(state, taken);
   const next = clone(state);
   next.consented = true;
   next.revision += 1;
   return { decision: ALLOW, state: next, events: [{ type: "ConsentGiven", session: next.id, ref: input.from, ...withActor(input), at: input.now }] };
 }
 
-/** End: identity, config, ended, live member, ability `end`. */
+/** End: identity, config, ended, live member, one identity per ref, ability `end`. */
 export async function evaluateEnd(host: EngineHost, state: SessionState, input: OpInput): Promise<Result> {
   const early = prelude(host, input.from);
   if (early) return refused(state, early);
   if (state.state === "ended") return refused(state, refuse(REASONS.ended, 410));
   if (!host.members) return refused(state, refuse(REASONS.unconfiguredMembers, 403));
-  if (!state.participants[input.from] || !(await askMembers(host, input.from))) return refused(state, refuse(REASONS.membership, 403));
-  const ability = await abilityGate(host, input.from, "end");
+  if (!own(state.participants, input.from) || !(await askMembers(host, input.from))) return refused(state, refuse(REASONS.membership, 403));
+  const ability = identityGate(state, input) ?? (await abilityGate(host, input.from, "end"));
   if (ability) return refused(state, ability);
   const next = clone(state);
   next.state = "ended";
@@ -760,10 +810,12 @@ export async function evaluateEnd(host: EngineHost, state: SessionState, input: 
   return { decision: ALLOW, state: next, events: [{ type: "SessionEnded", session: next.id, ref: input.from, ...withActor(input), at: input.now }] };
 }
 
-/** Leave: the sender must be a participant. Nothing else is asked. */
+/** Leave: the sender must be a participant, and the same person. Nothing else is asked. */
 export async function evaluateLeave(_host: EngineHost, state: SessionState, input: OpInput): Promise<Result> {
   if (!isRef(input.from)) return refused(state, refuse(REASONS.unidentified, 401));
-  if (!state.participants[input.from]) return refused(state, refuse(REASONS.membership, 403));
+  if (!own(state.participants, input.from)) return refused(state, refuse(REASONS.membership, 403));
+  const taken = identityGate(state, input);
+  if (taken) return refused(state, taken);
   const next = clone(state);
   const events: CoworkEvent[] = [{ type: "PeerLeft", session: next.id, ref: input.from, ...withActor(input), at: input.now }];
   removeParticipant(next, input.from, input.now, events);
@@ -771,14 +823,16 @@ export async function evaluateLeave(_host: EngineHost, state: SessionState, inpu
   return { decision: ALLOW, state: next, events };
 }
 
-/** Follow (or `target: null` to stop): identity, config, ended, not live, members, ability `follow`. */
+/** Follow (or `target: null` to stop): identity, config, ended, not live, members, one identity per ref, ability `follow`. */
 export async function evaluateFollow(host: EngineHost, state: SessionState, input: OpInput & { target: Ref | null }): Promise<Result> {
   const early = prelude(host, input.from) ?? sessionGate(state);
   if (early) return refused(state, early);
   if (!host.members) return refused(state, refuse(REASONS.unconfiguredMembers, 403));
   for (const ref of input.target === null ? [input.from] : [input.from, input.target]) {
-    if (!state.participants[ref] || !(await askMembers(host, ref))) return refused(state, refuse(REASONS.membership, 403));
+    if (!own(state.participants, ref) || !(await askMembers(host, ref))) return refused(state, refuse(REASONS.membership, 403));
   }
+  const taken = identityGate(state, input);
+  if (taken) return refused(state, taken);
   if (input.target !== null) {
     const ability = await abilityGate(host, input.from, "follow");
     if (ability) return refused(state, ability);
@@ -839,7 +893,7 @@ export const lastSeenOf = (p: ParticipantState): number => p.lastSeen ?? p.joine
 
 /** Record that `ref` was seen at `now`. The same state object when there is nothing to change. */
 export function touchParticipant(state: SessionState, ref: Ref, now: number): SessionState {
-  const p = state.participants[ref];
+  const p = own(state.participants, ref);
   if (!p || p.lastSeen === now) return state;
   const next = clone(state);
   next.participants[ref]!.lastSeen = now;
@@ -880,7 +934,7 @@ export function expireSession(
     events.push({ type: "SessionEnded", session: s.id, ref: s.starter, at: now, reason });
   };
   const empty = Object.keys(current.participants).length === 0;
-  if (presence.endWhenStarterLeaves && !current.participants[current.starter]) {
+  if (presence.endWhenStarterLeaves && !own(current.participants, current.starter)) {
     end("starter-left");
   } else if (empty) {
     const since = current.emptySince ?? null;

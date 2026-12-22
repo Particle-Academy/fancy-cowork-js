@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   DEFAULT_MIDDLEWARE,
@@ -22,11 +22,13 @@ import {
   type PresencePolicy,
   DEFAULT_PRESENCE,
   expireSession,
+  harden,
   lastSeenOf,
   sameIdentity,
   touchParticipant,
   isValidRef,
 } from "./engine";
+import { PublishError } from "./publisher";
 import { memoryStore, type CoworkStore } from "./store";
 import type {
   CoworkEvent,
@@ -72,6 +74,12 @@ export type CoworkOptions<Req = unknown> = {
   onEvent?: (event: CoworkEvent) => void;
   /** Server routing: send a relayed intent to everyone else on the session channel. */
   broadcast?: (channel: string, event: string, payload: Record<string, unknown>, exceptSocketId: string | undefined) => MaybePromise<void>;
+  /**
+   * A broadcast that threw or rejected. The change it announced is already saved, so the
+   * request still succeeds; a client that missed it catches up on its next `sync`. Without
+   * this hook each failure is one `console.warn`.
+   */
+  onBroadcastFailed?: (failure: BroadcastFailure) => unknown;
   now?: () => number;
   newId?: () => string;
   /**
@@ -84,6 +92,8 @@ export type CoworkOptions<Req = unknown> = {
 };
 
 export type IntentBody = { intent: Intent; view?: Ref; revision?: number; to?: Ref[]; id?: string; socketId?: string };
+/** What was not delivered, and why. Never the payload; `reason` is the built-in publisher's message, else the error's type. */
+export type BroadcastFailure = { channel: string; event: string; session: string; reason: string };
 export type DoctorReport = { ok: boolean; unbound: string[]; middleware: string[] };
 /** What `prune()` visited and did. `unsupported` when the store cannot list its sessions. */
 export type PruneReport = { checked: number; expired: number; ended: number; unsupported?: true };
@@ -111,7 +121,9 @@ export interface Cowork<Req = unknown> {
 const no = (status: number, reason: string, extra: Record<string, unknown> = {}): CoworkResponse => ({ status, body: { reason, ...extra } });
 const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SESSION_CHANNEL =/^presence-cowork\.session\.([A-Za-z0-9_-]{1,64})$/;
-const PARTICIPANT_CHANNEL = /^private-cowork\.participant\.(.{1,256})$/;
+const PARTICIPANT_CHANNEL = "private-cowork.participant.";
+/** The lock a starter's starts are counted under: shaped like a session id, whatever characters the ref has. */
+const startsKey = (ref: Ref): string => `starts-${createHash("sha256").update(ref).digest("hex").slice(0, 32)}`;
 
 /**
  * What a participant may see of a session: never rate counters or ranked timings.
@@ -168,6 +180,32 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
     }
   };
 
+  /** Announce a change that is already saved. A failure is reported, never thrown. */
+  const announce = async (channel: string, event: string, session: string, payload: Record<string, unknown>, exceptSocketId?: string): Promise<void> => {
+    if (!options.broadcast) return;
+    try {
+      await options.broadcast(channel, event, payload, exceptSocketId);
+    } catch (error) {
+      // The publisher's errors are written to be read. Anyone else's may hold a URL, a key or the payload.
+      const reason = error instanceof PublishError ? error.message : error instanceof Error ? error.constructor.name : "error";
+      if (!options.onBroadcastFailed) {
+        console.warn(`fancy-cowork: \`${event}\` on ${channel} was not delivered: ${reason}`);
+        return;
+      }
+      try {
+        await options.onBroadcastFailed({ channel, event, session, reason });
+      } catch {
+        /* A host listener cannot undo a committed change. */
+      }
+    }
+  };
+
+  /** A stored session, its ref-keyed maps without a prototype: a store's copy is an ordinary object. */
+  const load = async (id: string): Promise<SessionState | null> => {
+    const stored = await store.read(id);
+    return stored ? harden({ ...stored }) : null;
+  };
+
   /** Apply the presence policy to a stored state, persisting and emitting what it changed. Call inside the session's lock. */
   const expireStored = async (state: SessionState): Promise<SessionState> => {
     const expired = expireSession(state, now(), presence);
@@ -219,7 +257,8 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       members: members ? (ref) => members(session, participantFor(ref)) : null,
       authorize: authorize ? (ref, ability, intent) => authorize(participantFor(ref), ability, session, intent) : null,
       predicate: async (name, ctx, intent) => {
-        const fn = predicates?.[name];
+        // A class instance may hold the predicates; what every object inherits is not one of them.
+        const fn = predicates && (!(name in Object.prototype) || Object.prototype.hasOwnProperty.call(predicates, name)) ? predicates[name] : undefined;
         return fn ? (await fn(ctx, intent)) === true : undefined;
       },
       middleware: stack,
@@ -249,7 +288,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       if (needsConfig && !options.config) return no(403, REASONS.unconfiguredConfig);
       if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return no(404, "cowork.session.unknown");
       return store.withLock(id, async () => {
-        const stored = await store.read(id);
+        const stored = await load(id);
         if (!stored) return no(404, "cowork.session.unknown");
         // Presence first: an expired participant or an abandoned session is decided before anything else.
         const state = await expireStored(stored);
@@ -268,7 +307,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         const config = host.config ?? resolveConfig();
         const custom = after ? await after({ ...result, state: committed }, who, config) : undefined;
         if (custom) return custom;
-        await options.broadcast?.(`presence-cowork.session.${id}`, "cowork.session", publicSession(committed, config, at, presence.idleMs), undefined);
+        await announce(`presence-cowork.session.${id}`, "cowork.session", id, publicSession(committed, config, at, presence.idleMs));
         return { status: 200, body: { session: publicSession(committed, config, at, presence.idleMs) } };
       });
     });
@@ -290,8 +329,13 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         const reason = typeof answer === "object" && answer !== null && typeof answer.reason === "string" && answer.reason ? answer.reason : REASONS.authorize;
         return no(403, reason);
       }
-      if ((await store.countStarts(who.ref, at - 60_000)) >= config.rate.startsPerMinute) return no(429, REASONS.rate);
-      await store.recordStart(who.ref, at);
+      // Counted and recorded under one lock, so starts that arrive together cannot all see room.
+      const admitted = await store.withLock(startsKey(who.ref), async () => {
+        if ((await store.countStarts(who.ref, at - 60_000)) >= config.rate.startsPerMinute) return false;
+        await store.recordStart(who.ref, at);
+        return true;
+      });
+      if (!admitted) return no(429, REASONS.rate);
       const state = createSessionState({
         id: draft.id,
         state: draft.state,
@@ -325,7 +369,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         id,
         (host, state, who) => evaluateActivate(host, state, opInput(who, body?.route)),
         async (result, _who, config) => {
-          await options.broadcast?.(`private-cowork.participant.${result.state.starter}`, "cowork.activated", { session: result.state.id }, undefined);
+          await announce(`${PARTICIPANT_CHANNEL}${result.state.starter}`, "cowork.activated", result.state.id, { session: result.state.id });
           return { status: 200, body: { session: publicSession(result.state, config) } };
         },
       ),
@@ -361,7 +405,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         },
         async (result) => {
           const socketId = typeof body?.socketId === "string" && /^\d+\.\d+$/.test(body.socketId) ? body.socketId : undefined;
-          await options.broadcast?.(`presence-cowork.session.${id}`, "cowork.intent", { ...envelope, intent: body.intent }, socketId);
+          await announce(`presence-cowork.session.${id}`, "cowork.intent", id, { ...envelope, intent: body.intent }, socketId);
           return { status: 202, body: { id: envelope.id, revision: result.state.revision } };
         },
       );
@@ -373,7 +417,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         if (!options.config) return no(403, REASONS.unconfiguredConfig);
         if (typeof id !== "string" || !SESSION_ID.test(id)) return no(404, "cowork.session.unknown");
         return store.withLock(id, async () => {
-          const stored = await store.read(id);
+          const stored = await load(id);
           if (!stored) return no(404, "cowork.session.unknown");
           const state = await expireStored(stored);
           if (!options.members) return no(403, REASONS.unconfiguredMembers);
@@ -388,7 +432,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         if (isResponse(who)) return who;
         if (typeof id !== "string" || !SESSION_ID.test(id)) return no(404, "cowork.session.unknown");
         return store.withLock(id, async () => {
-          const stored = await store.read(id);
+          const stored = await load(id);
           if (!stored) return no(404, "cowork.session.unknown");
           const state = await expireStored(stored);
           if (state.state === "ended") return no(410, REASONS.ended);
@@ -406,7 +450,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       const report: PruneReport = { checked: 0, expired: 0, ended: 0 };
       for (const id of await store.ids()) {
         await store.withLock(id, async () => {
-          const stored = await store.read(id);
+          const stored = await load(id);
           if (!stored) return;
           report.checked += 1;
           const result = expireSession(stored, now(), presence);
@@ -423,14 +467,13 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       guarded(async () => {
         const who = await identifyOrRefuse(req);
         if (isResponse(who)) return who;
-        const participant = typeof channelName === "string" ? PARTICIPANT_CHANNEL.exec(channelName) : null;
-        if (participant) return participant[1] === who.ref ? { status: 200, body: {} } : no(403, "cowork.denied.channel");
+        if (channelName === `${PARTICIPANT_CHANNEL}${who.ref}`) return { status: 200, body: {} };
         const session = typeof channelName === "string" ? SESSION_CHANNEL.exec(channelName) : null;
         if (!session) return no(403, "cowork.denied.channel");
         if (!options.config) return no(403, REASONS.unconfiguredConfig);
         const sessionId = session[1]!;
         const state = await store.withLock(sessionId, async () => {
-          const stored = await store.read(sessionId);
+          const stored = await load(sessionId);
           return stored ? expireStored(stored) : null;
         });
         if (!state) return no(404, "cowork.session.unknown");
@@ -438,6 +481,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         if (!options.members) return no(403, REASONS.unconfiguredMembers);
         const joined = state.participants[who.ref];
         if ((await options.members(state, who)) !== true || !joined) return no(403, REASONS.membership);
+        if (!sameIdentity(joined.actingFor, who.actingFor)) return no(409, REASONS.refInUse);
         return {
           status: 200,
           body: {
