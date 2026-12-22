@@ -17,6 +17,7 @@ import {
   globMatch,
   holderOf,
   memoryStore,
+  participantChannel,
   rankedSummary,
   resolveConfig,
   resolveStack,
@@ -277,8 +278,9 @@ describe("names every object inherits are not participants", () => {
   });
 
   it("nor ranked, predicates or middleware by an inherited name", async () => {
-    const ranked = resolveConfig({ control: { mode: "ranked", rank: Object.create({ b: 9 }) as Record<string, number> } });
-    expect(rankedSummary(state(), ranked)!.ranks.b).toBe(0);
+    const ranked = resolveConfig({ control: { mode: "ranked", rank: { valueOf: undefined, b: 9 } as never } });
+    const session = createSessionState({ id: "s", state: "live", starter: "b", participants: [{ ref: "b" }, { ref: "valueOf" }, { ref: "toString" }], now: 0 });
+    expect({ ...rankedSummary(session, ranked)!.ranks }).toEqual({ b: 9, valueOf: 0, toString: 0 });
     expect(() => resolveStack(["toString" as "audit"])).toThrow(TypeError);
 
     // A deny rule naming a predicate nobody defined must deny, whatever its name.
@@ -335,26 +337,37 @@ describe("the start limit holds for starts that arrive together", () => {
     expect((await h.app.start(B)).status).toBe(201);
   });
 
-  it("locks per starter, under a key shaped like a session id", async () => {
-    const keys: string[] = [];
+  it("takes the store's start lock, and never `withLock`, so a store's own locks keep working", async () => {
+    const starters: string[] = [];
     const inner = memoryStore();
     const h = host({
       store: {
         ...inner,
-        withLock: (key, fn) => {
-          keys.push(key);
-          return inner.withLock(key, fn);
+        withLock: () => Promise.reject(new Error("a start has no session row to lock")),
+        withStartLock: (ref, fn) => {
+          starters.push(ref);
+          return inner.withStartLock!(ref, fn);
         },
       },
     });
-    await h.app.start({ who: "user:1" });
-    await h.app.start({ who: "user:1" });
-    await h.app.start(A);
-    expect(keys).toHaveLength(3);
-    for (const key of keys) expect(key).toMatch(/^starts-[a-f0-9]{32}$/);
-    expect(keys[0]).toBe(keys[1]);
-    expect(keys[2]).not.toBe(keys[0]);
+    expect((await h.app.start({ who: "user:1" })).status).toBe(201);
+    expect((await h.app.start(A)).status).toBe(201);
+    expect(starters).toEqual(["user:1", "a"]);
   });
+
+  it("works with a store that has no start lock and guards everything with one mutex", async () => {
+    const inner = memoryStore();
+    let tail: Promise<unknown> = Promise.resolve();
+    const alone = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = tail.then(fn, fn);
+      tail = run.catch(() => undefined);
+      return run;
+    };
+    const { withStartLock: _none, ...store } = { ...inner, withLock: <T>(_id: string, fn: () => Promise<T>) => alone(fn), recordStart: (ref: string, at: number) => alone(async () => inner.recordStart(ref, at)) };
+    const h = host({ store });
+    for (let i = 0; i < 5; i++) expect((await h.app.start(A)).status).toBe(201);
+    expect((await h.app.start(A)).status).toBe(429);
+  }, 2000);
 });
 
 describe("a broadcast that fails after the change is kept", () => {
@@ -419,30 +432,59 @@ describe("a broadcast that fails after the change is kept", () => {
   });
 });
 
-describe("channel auth for refs of any allowed shape", () => {
+describe("a participant's own channel", () => {
   const sign = (channel: string, channelData?: string) =>
     signPusherAuth({ key: "k", secret: "s", socketId: "1.2", channel, ...(channelData !== undefined ? { channelData } : {}) });
+  const refs = ["user:1", "guest:ab cd", "zo\u00eb", "a/b", "r".repeat(256), `a${String.fromCharCode(0x2028)}b`];
 
-  it("signs a participant's own channel when the ref has a colon, a space or an accent", () => {
-    for (const ref of ["user:1", "guest:ab cd", "zoë", "a/b", "r".repeat(256)]) {
-      const channel = `private-cowork.participant.${ref}`;
+  it("is signed for every ref, by a name without a colon", () => {
+    for (const ref of refs) {
+      const channel = participantChannel(ref);
+      expect(channel).not.toContain(":");
       expect(sign(channel)).toEqual({ auth: `k:${createHmac("sha256", "s").update(`1.2:${channel}`).digest("hex")}` });
     }
   });
 
-  it("still refuses a name that is not a ref, and any other channel with a colon", () => {
-    for (const ref of ["", "a\nb", "__proto__", "r".repeat(257)]) expect(() => sign(`private-cowork.participant.${ref}`)).toThrow(TypeError);
-    for (const channel of ["private-orders:1", "presence-cowork.session.a:b", "presence-x:{}"]) expect(() => sign(channel)).toThrow(TypeError);
-    // Member data belongs to presence channels: a colon in the name must not move what is signed.
-    expect(() => sign("private-cowork.participant.user:1", "{}")).toThrow(TypeError);
+  it("never signs a name with a colon, where a client could move what the signature covers", () => {
+    for (const channel of ["private-cowork.participant.user:1", "private-orders:1", "presence-cowork.session.a:b", "presence-x:{}"]) {
+      expect(() => sign(channel)).toThrow(TypeError);
+      expect(() => sign(channel, "{}")).toThrow(TypeError);
+    }
+    for (const ref of ["", "a\nb", "__proto__", "r".repeat(257), String.fromCharCode(0xd800)]) expect(() => participantChannel(ref)).toThrow(TypeError);
   });
 
-  it("admits the participant itself, whatever characters its ref has, and nobody else", async () => {
-    const odd = `a${String.fromCharCode(0x2028)}b`; // a line separator is not a control character
+  it("does not exist for half a character, which is nobody's ref", async () => {
     const h = host();
-    expect((await h.app.authorizeChannel({ who: odd }, `private-cowork.participant.${odd}`)).status).toBe(200);
-    expect((await h.app.authorizeChannel({ who: odd }, `private-cowork.participant.${odd}x`)).status).toBe(403);
+    expect((await h.app.start({ who: `a${String.fromCharCode(0xd800)}` })).status).toBe(401);
+    expect(await h.store.count()).toBe(0);
+  });
+
+  it("admits the participant itself and nobody else", async () => {
+    const h = host();
+    for (const ref of refs) {
+      expect((await h.app.authorizeChannel({ who: ref }, participantChannel(ref))).status).toBe(200);
+      expect((await h.app.authorizeChannel({ who: ref }, `${participantChannel(ref)}x`)).status).toBe(403);
+    }
+    expect((await h.app.authorizeChannel({ who: "user:1:2" }, participantChannel("user:1"))).status).toBe(403);
     expect((await h.app.authorizeChannel(A, "private-cowork.participant.")).status).toBe(403);
+  });
+
+  it("tells a client that asks for its old name the new one, and nobody else's", async () => {
+    const h = host();
+    const old = "private-cowork.participant.user:1";
+    expect(await h.app.authorizeChannel({ who: "user:1" }, old)).toEqual({ status: 403, body: { reason: "cowork.denied.channel", channel: "private-cowork.participant.user=3A1" } });
+    expect(await h.app.authorizeChannel(A, old)).toEqual({ status: 403, body: { reason: "cowork.denied.channel" } });
+  });
+
+  it("is named in the answer to a start or request, and used for the activation", async () => {
+    const h = host();
+    const requested = await h.app.request({ who: "user:1" });
+    const channel = "private-cowork.participant.user=3A1";
+    expect(requested.body.channel).toBe(channel);
+    expect((await h.app.start(A)).body.channel).toBe("private-cowork.participant.a");
+    const id = (requested.body as { session: { id: string } }).session.id;
+    expect((await h.app.activate(B, id)).status).toBe(200);
+    expect(h.broadcast.mock.calls.map((call) => call[0])).toContain(channel);
   });
 });
 
@@ -522,4 +564,109 @@ describe("a consent, routing or scope nobody knows", () => {
 
 it("exports what the documentation names", () => {
   expect(cowork).toHaveProperty("PublishError");
+});
+
+describe("a rank from the host", () => {
+  const blocked = async (rank: unknown) => {
+    const h = engineHost({ control: { mode: "ranked", rank } as never });
+    const first = await evaluateIntent(h, state(), { from: "a", envelope: { view: "b", revision: 0 }, intent: { kind: "scroll", y: 1 }, now: 1 });
+    return (await evaluateIntent(h, first.state, { from: "b", envelope: { view: "b", revision: 0 }, intent: { kind: "scroll", y: 1 }, now: 2 })).decision.allow === false;
+  };
+
+  it("may come from a class or a proxy", async () => {
+    expect(await blocked({ a: 2, b: 1 })).toBe(true);
+    expect(await blocked(Object.create({ a: 2, b: 1 }))).toBe(true);
+    expect(await blocked(new Proxy({}, { get: (_target, key) => (key === "a" ? 2 : 1) }))).toBe(true);
+    expect(await blocked({})).toBe(false);
+  });
+});
+
+describe("a host that fails", () => {
+  const typo = (): SessionConfigInput => ({ control: { mode: "Free" } }) as never;
+
+  it("is told what went wrong, through `onError`", async () => {
+    const errors: unknown[] = [];
+    const h = host({ config: typo, onError: (error) => errors.push(error) });
+    expect(await h.app.start(A)).toEqual({ status: 500, body: { reason: "cowork.host.error" } });
+    expect(errors.map(String)).toEqual([expect.stringContaining("`control.mode`")]);
+  });
+
+  it("is told on the console without the hook, and a hook that fails changes nothing", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect((await host({ config: typo }).app.start(A)).status).toBe(500);
+    expect(error).toHaveBeenCalledTimes(1);
+    const boom = () => { throw new Error("no"); };
+    for (const onError of [boom, async () => boom()]) expect((await host({ config: typo, onError }).app.start(A)).status).toBe(500);
+  });
+
+  it("can still be left, and still hears heartbeats, without a valid config", async () => {
+    let config: SessionConfigInput = { consent: "none", control: { mode: "free" } };
+    const errors: unknown[] = [];
+    const h = host({ config: () => config, onError: (error) => errors.push(error) });
+    const id = await live(h);
+    config = typo();
+    expect((await h.app.heartbeat(B, id)).status).toBe(204);
+    expect((await h.app.leave(B, id)).status).toBe(200);
+    expect(Object.keys((await h.store.read(id))!.participants)).toEqual(["a"]);
+    expect(errors).toHaveLength(1);
+    expect((await h.app.join(B, id)).status).toBe(500);
+  });
+
+  it("shows in `doctor()`", () => {
+    const report = (config: unknown) => host({ config: config as never }).app.doctor();
+    expect(report(() => ({}))).toMatchObject({ ok: true, config: "ok" });
+    expect(report(typo)).toMatchObject({ ok: false, config: expect.stringContaining("`control.mode`") });
+    // What a sample session cannot answer is said, not passed off as fine and not a failure.
+    expect(report(async () => typo())).toMatchObject({ ok: true, config: "not checked" });
+    expect(report(() => { throw new Error("no such booking"); })).toMatchObject({ ok: true, config: "not checked" });
+    expect(createCowork().doctor()).toMatchObject({ ok: false, config: "not checked" });
+  });
+});
+
+describe("host callbacks get ordinary objects", () => {
+  it("so `hasOwnProperty` works on a session's maps, on every call", async () => {
+    const seen: boolean[] = [];
+    const look = (s: SessionState) => {
+      seen.push(s.participants.hasOwnProperty("a"), s.control.hasOwnProperty("a"), s.last.hasOwnProperty("a"), s.rate.hasOwnProperty("a"));
+      return true;
+    };
+    // A store that hands back the very object it was given, not a copy.
+    const kept = new Map<string, SessionState>();
+    const h = host({
+      store: { ...memoryStore(), read: (id) => kept.get(id) ?? null, write: (s) => void kept.set(s.id, s) },
+      members: look,
+      authorize: (_who, _ability, s) => look(s),
+      config: (s) => (look(s), { consent: "none", control: { mode: "free" } }),
+      middleware: (defaults) => [(ctx, _intent, next) => (look(ctx.session), next()), ...defaults],
+    });
+    const id = await live(h);
+    expect((await h.app.intent(B, id, { intent: { kind: "scroll", y: 1 }, view: "b", revision: 0 })).status).toBe(202);
+    expect((await h.app.sync(A, id)).status).toBe(200);
+    expect((await h.app.heartbeat(A, id)).status).toBe(204);
+    expect((await h.app.authorizeChannel(A, `presence-cowork.session.${id}`)).status).toBe(200);
+    h.tick(130_000); // both idle: the sweep hands over a changed copy
+    expect((await h.app.sync(A, id)).status).toBe(200);
+    expect(seen).toContain(true);
+  });
+});
+
+describe("what a client may send", () => {
+  it("follow takes a ref or null, nothing else", async () => {
+    const h = host();
+    const id = await live(h);
+    for (const target of [["b"], [["b"]], 5, {}, true, "", "__proto__"]) {
+      expect(await h.app.follow(A, id, { target } as never)).toEqual({ status: 422, body: { reason: "cowork.invalid.intent" } });
+    }
+    expect((await h.app.follow(A, id, { target: "b" })).status).toBe(200);
+    expect((await h.app.follow(A, id, { target: null })).status).toBe(200);
+  });
+
+  it("an intent may nest 62 levels, as in PHP", async () => {
+    const nested = (depth: number) => JSON.parse(`${"[".repeat(depth)}${"]".repeat(depth)}`) as unknown;
+    const h = host();
+    const id = await live(h);
+    const send = (depth: number) => h.app.intent(B, id, { intent: { kind: "app", topic: "t", payload: nested(depth) } });
+    expect((await send(61)).status).toBe(202);
+    for (const depth of [62, 5000]) expect(await send(depth)).toEqual({ status: 422, body: { reason: "cowork.invalid.intent" } });
+  });
 });

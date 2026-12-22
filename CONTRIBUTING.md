@@ -21,7 +21,10 @@ browser side is in `@particle-academy/agent-integrations`.
 - `src/server.ts`: `createCowork(options)`: framework-agnostic handlers returning
   `{ status, body }`, start rate limit, channel auth, `doctor()`, `publicSession`.
 - `src/store.ts`: `CoworkStore` interface and `memoryStore()`.
-- `src/pusher.ts`: `signPusherAuth` (HMAC-SHA256, Pusher protocol).
+- `src/pusher.ts`: `signPusherAuth` (HMAC-SHA256, Pusher protocol) and `participantChannel`.
+  Never sign a name with a colon: a client may send `channel_data` for a private channel.
+- `conformance/cowork-limits-v1.json`: urls, route rules, which kinds a rule covers, and
+  channel names. Byte-identical in the PHP, Node, browser and Python packages.
 - `conformance/cowork-v1.json`: the shared fixtures. Byte-identical in the PHP repo and
   in agent-integrations; pinned by SHA-256 in `tests/fixtures.ts`.
 - `tests/sabotage.mjs`: breaks one clause at a time; every mutation must be caught.

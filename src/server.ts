@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import {
   DEFAULT_MIDDLEWARE,
@@ -22,13 +22,14 @@ import {
   type PresencePolicy,
   DEFAULT_PRESENCE,
   expireSession,
-  harden,
   lastSeenOf,
+  own,
   sameIdentity,
   touchParticipant,
   isValidRef,
 } from "./engine";
 import { PublishError } from "./publisher";
+import { participantChannel } from "./pusher";
 import { memoryStore, type CoworkStore } from "./store";
 import type {
   CoworkEvent,
@@ -80,6 +81,12 @@ export type CoworkOptions<Req = unknown> = {
    * this hook each failure is one `console.warn`.
    */
   onBroadcastFailed?: (failure: BroadcastFailure) => unknown;
+  /**
+   * An error the package answered with `500 cowork.host.error`: one of your callbacks or your
+   * store threw, or the config is not valid. Also one that `leave` went on without. Without
+   * this hook each is one `console.error`.
+   */
+  onError?: (error: unknown) => unknown;
   now?: () => number;
   newId?: () => string;
   /**
@@ -94,7 +101,8 @@ export type CoworkOptions<Req = unknown> = {
 export type IntentBody = { intent: Intent; view?: Ref; revision?: number; to?: Ref[]; id?: string; socketId?: string };
 /** What was not delivered, and why. Never the payload; `reason` is the built-in publisher's message, else the error's type. */
 export type BroadcastFailure = { channel: string; event: string; session: string; reason: string };
-export type DoctorReport = { ok: boolean; unbound: string[]; middleware: string[] };
+/** `config`: `ok`, what is wrong with it, or `not checked` when it cannot answer for a sample session. */
+export type DoctorReport = { ok: boolean; unbound: string[]; config: string; middleware: string[] };
 /** What `prune()` visited and did. `unsupported` when the store cannot list its sessions. */
 export type PruneReport = { checked: number; expired: number; ended: number; unsupported?: true };
 
@@ -113,17 +121,22 @@ export interface Cowork<Req = unknown> {
   heartbeat(req: Req, id: string): Promise<CoworkResponse>;
   /** Apply the presence policy to every stored session; for a scheduler. Needs a store with `ids()`. */
   prune(): Promise<PruneReport>;
-  /** Channel auth for `presence-cowork.session.{id}` and `private-cowork.participant.{ref}`. Sign the answer with {@link signPusherAuth}. */
+  /** Channel auth for `presence-cowork.session.{id}` and the caller's own {@link participantChannel}. Sign the answer with {@link signPusherAuth}. */
   authorizeChannel(req: Req, channelName: string): Promise<CoworkResponse>;
   doctor(): DoctorReport;
 }
 
 const no = (status: number, reason: string, extra: Record<string, unknown> = {}): CoworkResponse => ({ status, body: { reason, ...extra } });
 const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/;
-const SESSION_CHANNEL =/^presence-cowork\.session\.([A-Za-z0-9_-]{1,64})$/;
-const PARTICIPANT_CHANNEL = "private-cowork.participant.";
-/** The lock a starter's starts are counted under: shaped like a session id, whatever characters the ref has. */
-const startsKey = (ref: Ref): string => `starts-${createHash("sha256").update(ref).digest("hex").slice(0, 32)}`;
+const SESSION_CHANNEL = /^presence-cowork\.session\.([A-Za-z0-9_-]{1,64})$/;
+/** A session as an ordinary object with ordinary maps, for the host's callbacks. The engine never relies on their prototype. */
+const plain = (state: SessionState): SessionState => ({
+  ...state,
+  participants: { ...state.participants },
+  control: { ...state.control },
+  last: { ...state.last },
+  rate: { ...state.rate },
+});
 
 /**
  * What a participant may see of a session: never rate counters or ranked timings.
@@ -200,10 +213,22 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
     }
   };
 
-  /** A stored session, its ref-keyed maps without a prototype: a store's copy is an ordinary object. */
+  /** Tell the host what went wrong. Never throws. */
+  const report = async (error: unknown): Promise<void> => {
+    if (!options.onError) {
+      console.error("fancy-cowork:", error);
+      return;
+    }
+    try {
+      await options.onError(error);
+    } catch {
+      /* The answer is already decided. */
+    }
+  };
+
   const load = async (id: string): Promise<SessionState | null> => {
     const stored = await store.read(id);
-    return stored ? harden({ ...stored }) : null;
+    return stored ? plain(stored) : null;
   };
 
   /** Apply the presence policy to a stored state, persisting and emitting what it changed. Call inside the session's lock. */
@@ -213,13 +238,14 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       await store.write(expired.state);
       emit(expired.events);
     }
-    return expired.state;
+    return expired.state === state ? state : plain(expired.state);
   };
 
   const guarded = async (fn: () => Promise<CoworkResponse>): Promise<CoworkResponse> => {
     try {
       return await fn();
-    } catch {
+    } catch (error) {
+      await report(error);
       return no(500, "cowork.host.error");
     }
   };
@@ -228,17 +254,29 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
     if (!options.identify) return no(403, REASONS.unconfiguredIdentity);
     const who = await options.identify(req);
     // A reserved name (__proto__, constructor, prototype) is never a ref: refs key state maps.
-    if (!who || !isValidRef(who.ref)) return no(401, "cowork.unidentified");
+    // Nor is half a character: it has no UTF-8, so no channel name and no JSON other languages read.
+    if (!who || !isValidRef(who.ref) || /\p{Cs}/u.test(who.ref)) return no(401, "cowork.unidentified");
     return who;
   }
 
   const isResponse = (v: unknown): v is CoworkResponse => typeof v === "object" && v !== null && "status" in v && "body" in v;
 
-  async function hostFor(session: SessionState, caller: Participant): Promise<EngineHost> {
-    const config = options.config ? resolveConfig(await options.config(session)) : null;
+  async function configFor(session: SessionState, needed: boolean): Promise<SessionConfig | null> {
+    if (!options.config) return null;
+    try {
+      return resolveConfig(await options.config(session));
+    } catch (error) {
+      if (needed) throw error;
+      await report(error); // leaving must work whatever the config says
+      return null;
+    }
+  }
+
+  async function hostFor(session: SessionState, caller: Participant, needsConfig: boolean): Promise<EngineHost> {
+    const config = await configFor(session, needsConfig);
     const participantFor = (ref: Ref): Participant => {
       if (ref === caller.ref) return caller;
-      const stored = session.participants[ref];
+      const stored = own(session.participants, ref);
       return stored
         ? {
             ref,
@@ -292,7 +330,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         if (!stored) return no(404, "cowork.session.unknown");
         // Presence first: an expired participant or an abandoned session is decided before anything else.
         const state = await expireStored(stored);
-        const host = await hostFor(state, who);
+        const host = await hostFor(state, who, needsConfig);
         const result = await run(host, state, who);
         if (!result.decision.allow) {
           const { reason, status, blockedUntil } = result.decision;
@@ -319,7 +357,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       if (isResponse(who)) return who;
       if (!options.config) return no(403, REASONS.unconfiguredConfig);
       const at = now();
-      const draft = createSessionState({ id: newId(), state: mode === "start" ? "live" : "requested", starter: who.ref, now: at });
+      const draft = plain(createSessionState({ id: newId(), state: mode === "start" ? "live" : "requested", starter: who.ref, now: at }));
       const config = resolveConfig(await options.config(draft));
       if (!options.members) return no(403, REASONS.unconfiguredMembers);
       if ((await options.members(draft, who)) !== true) return no(403, REASONS.membership);
@@ -329,13 +367,13 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         const reason = typeof answer === "object" && answer !== null && typeof answer.reason === "string" && answer.reason ? answer.reason : REASONS.authorize;
         return no(403, reason);
       }
-      // Counted and recorded under one lock, so starts that arrive together cannot all see room.
-      const admitted = await store.withLock(startsKey(who.ref), async () => {
+      const admit = async () => {
         if ((await store.countStarts(who.ref, at - 60_000)) >= config.rate.startsPerMinute) return false;
         await store.recordStart(who.ref, at);
         return true;
-      });
-      if (!admitted) return no(429, REASONS.rate);
+      };
+      // Under the store's start lock, starts that arrive together cannot all see room.
+      if (!(await (store.withStartLock ? store.withStartLock(who.ref, admit) : admit()))) return no(429, REASONS.rate);
       const state = createSessionState({
         id: draft.id,
         state: draft.state,
@@ -356,9 +394,30 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       if (mode === "request") events.push({ type: "SessionRequested", session: state.id, ref: who.ref, ...actor, at });
       events.push({ type: "PeerJoined", session: state.id, ref: who.ref, ...actor, at });
       emit(events);
-      return { status: 201, body: { session: publicSession(state, config) } };
+      return { status: 201, body: { session: publicSession(state, config), channel: participantChannel(who.ref) } };
     });
   }
+
+  /** The config as it answers for a session nobody is in. One that needs a real session, or is async, is not judged. */
+  const sampleConfig = (): string => {
+    let input: MaybePromise<SessionConfigInput>;
+    try {
+      if (!options.config) return "not checked";
+      input = options.config(plain(createSessionState({ id: "doctor", state: "live", starter: "doctor", now: now() })));
+    } catch {
+      return "not checked";
+    }
+    if (typeof (input as Promise<unknown> | undefined)?.then === "function") {
+      (input as Promise<unknown>).then(undefined, () => undefined);
+      return "not checked";
+    }
+    try {
+      resolveConfig(input as SessionConfigInput);
+      return "ok";
+    } catch (error) {
+      return error instanceof Error ? error.message : "not valid";
+    }
+  };
 
   return {
     start: (req, body) => create(req, "start", body?.route),
@@ -369,7 +428,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         id,
         (host, state, who) => evaluateActivate(host, state, opInput(who, body?.route)),
         async (result, _who, config) => {
-          await announce(`${PARTICIPANT_CHANNEL}${result.state.starter}`, "cowork.activated", result.state.id, { session: result.state.id });
+          await announce(participantChannel(result.state.starter), "cowork.activated", result.state.id, { session: result.state.id });
           return { status: 200, body: { session: publicSession(result.state, config) } };
         },
       ),
@@ -437,7 +496,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
           const state = await expireStored(stored);
           if (state.state === "ended") return no(410, REASONS.ended);
           if (!options.members) return no(403, REASONS.unconfiguredMembers);
-          const joined = state.participants[who.ref];
+          const joined = own(state.participants, who.ref);
           if (!joined || (await options.members(state, who)) !== true) return no(403, REASONS.membership);
           if (!sameIdentity(joined.actingFor, who.actingFor)) return no(409, REASONS.refInUse);
           const touched = touchParticipant(state, who.ref, now());
@@ -467,7 +526,10 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       guarded(async () => {
         const who = await identifyOrRefuse(req);
         if (isResponse(who)) return who;
-        if (channelName === `${PARTICIPANT_CHANNEL}${who.ref}`) return { status: 200, body: {} };
+        const mine = participantChannel(who.ref);
+        if (channelName === mine) return { status: 200, body: {} };
+        // The name before refs were escaped. Not signed; the caller is told its own new one.
+        if (channelName === `private-cowork.participant.${who.ref}`) return no(403, "cowork.denied.channel", { channel: mine });
         const session = typeof channelName === "string" ? SESSION_CHANNEL.exec(channelName) : null;
         if (!session) return no(403, "cowork.denied.channel");
         if (!options.config) return no(403, REASONS.unconfiguredConfig);
@@ -479,7 +541,7 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
         if (!state) return no(404, "cowork.session.unknown");
         if (state.state === "ended") return no(410, REASONS.ended);
         if (!options.members) return no(403, REASONS.unconfiguredMembers);
-        const joined = state.participants[who.ref];
+        const joined = own(state.participants, who.ref);
         if ((await options.members(state, who)) !== true || !joined) return no(403, REASONS.membership);
         if (!sameIdentity(joined.actingFor, who.actingFor)) return no(409, REASONS.refInUse);
         return {
@@ -494,9 +556,11 @@ export function createCowork<Req = unknown>(options: CoworkOptions<Req> = {}): C
       }),
     doctor: () => {
       const unbound = (["identify", "members", "authorize", "config"] as const).filter((name) => !options[name]);
+      const config = sampleConfig();
       return {
-        ok: unbound.length === 0,
+        ok: unbound.length === 0 && (config === "ok" || config === "not checked"),
         unbound: [...unbound],
+        config,
         middleware: stack.map((entry) => (typeof entry === "string" ? entry : "host")),
       };
     },

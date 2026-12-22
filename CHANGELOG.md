@@ -27,8 +27,31 @@ upgrading.
     422). What to do: leave it out where you have none.
   - A `route` over 2048 characters is stored as `/`. What to do: nothing, unless your
     paths are that long.
+- **BREAKING: a route rule covers every spelling of a path.** A visit whose path has a `.`
+  or `..` part, escaped or not, is refused (`cowork.denied.origin`, 422), and a `route` like
+  that is stored as `/`. `routes` globs treat an escaped character and the character itself,
+  and `//` and `/`, as the same. What to do: send the path the browser shows
+  (`location.pathname`); check any `routes` glob that relied on an escaped spelling being
+  different.
+- **BREAKING: a rule that names `app`, `cursor`, `activity` or `control` in `kinds` now
+  applies.** It was ignored. A rule without `kinds` covers what it did: the kinds that act on
+  a view. What to do: read your `limits` rules that name one of the four. An `allow` rule
+  naming one now limits that kind to what your allow rules match.
+- **BREAKING: a participant's own channel has a new name when its ref has other characters
+  than letters, digits and `_@,.;-`.** `user:1` is now
+  `private-cowork.participant.user=3A1`, so the signature for one person's channel can never
+  serve for another's. What to do: subscribe to the `channel` that a start or request now answers with. An old client asking for the old
+  name gets 403 with the new name in `channel`, and until it uses that it misses
+  `cowork.activated`; everything on the session's own channel keeps working. Refs without
+  other characters keep their name.
+- **BREAKING: `signPusherAuth` signs no channel name with a colon**, or over 164 characters
+  (a participant's own channel may be longer). What to do: nothing, if you sign what
+  `authorizeChannel` allowed.
+- **BREAKING: `follow` takes a ref or `null`**; anything else is 422
+  `cowork.invalid.intent`, as in PHP. An intent nested deeper than 62 levels is 422 too,
+  where it answered 500. What to do: nothing, unless you send either.
 - **Names every JavaScript object inherits, such as `valueOf`, are no longer taken for
-  participants**, ranks, predicates or middleware. Nothing to do.
+  participants**, predicates or middleware. Nothing to do.
 - **BREAKING: an unknown `control.mode` throws** instead of meaning free control; the
   handlers answer `500 cowork.host.error` and nothing is saved. A `control` without a
   `mode` is now `baton`, the default. What to do: check the spelling in your `config`:
@@ -45,23 +68,27 @@ upgrading.
 
 - `onBroadcastFailed` on `createCowork`, the `BroadcastFailure` type, and `PublishError`,
   which the built-in publisher now throws (still an `Error`, same messages).
+- `onError` on `createCowork`: the error behind each `500 cowork.host.error`. Without it,
+  each is one `console.error`; before, nothing said why.
+- `doctor()` checks your `config` on a sample session: `config` is `ok`, what is wrong with
+  it (then `ok` is false), or `not checked` when it is async or needs a real session.
+- `participantChannel(ref)`, and `channel` in the answer to `start` and `request`.
 
 ### Fixed
 
-- **The start limit holds when starts arrive together.** Counting and recording now run
-  under `store.withLock("starts-<hash>")`. What to do: nothing with `memoryStore()`. If
-  you wrote a store, `withLock` must hold for a key that is no session's id; one that
-  locks the session's row keeps working and stays without this protection.
+- **The start limit holds when starts arrive together**, for a store with the new optional
+  method `withStartLock(ref, fn)`. `memoryStore()` has it. What to do: if you wrote a
+  store, add it; a store without it works as before, without this protection.
+- **`leave` works without a valid config**, as `heartbeat` does: a typo no longer keeps
+  people in a session.
 - **BREAKING: a failed broadcast no longer answers 500 for a change that was saved.** The
   request succeeds, and the failure goes to `onBroadcastFailed`, or to `console.warn`
   without one. What to do: if you watched for that 500, pass `onBroadcastFailed`.
 - A `route` that is not text on `start` or `request` is stored as `/` instead of
   answering 500.
-- `signPusherAuth` signs a participant's own channel for every valid ref, such as
-  `private-cowork.participant.user:1`. Other channels keep the protocol's characters. A
-  reserved name (`__proto__`, `constructor`, `prototype`) is no longer signed.
-- `authorizeChannel` admits a participant whose ref holds a line separator to its own
-  channel.
+- Every valid ref has a channel of its own that can be signed; a ref with a colon, a space
+  or a letter outside ASCII had none.
+- A ref with half of a surrogate pair is nobody (401): it has no UTF-8 form.
 - Preserve the third-party checker exit code through checkout cleanup on Windows CI; a failed check can no longer report success.
 
 ### Changed

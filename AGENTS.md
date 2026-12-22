@@ -32,7 +32,8 @@ key; MCP id `fancy-ui`). This package is listed there. Server-side packages are 
 - **Host contracts** you bind: `identify`, `members`, `authorize`, `config`,
   optional `middleware` and `store` (defaults to `memoryStore()`, one process).
   `broadcast` publishes; `createPusherPublisher(...)` is the built-in publisher
-  for any Pusher-protocol server, and `signPusherAuth(...)` signs channel auth.
+  for any Pusher-protocol server, and `signPusherAuth(...)` signs channel auth. `start`
+  and `request` answer with the caller's own `channel`; do not build that name by hand.
 - **Middleware:** `(ctx, intent, next) => Decision`. Default stack, each
   removable by name: `membership`, `authorize`, `payloadSize`, `sameOrigin`,
   `masking`, `limits`, `revision`, `control`, `rateLimit`, `audit`. Pass
@@ -55,12 +56,17 @@ key; MCP id `fancy-ui`). This package is listed there. Server-side packages are 
   an anonymous visitor is whatever ref your `identify` returns (for example a
   signed guest token you issued).
 - **`memoryStore()` serialises per process only.** A multi-process host needs a
-  store whose `withLock` holds across processes, for any key it is given: the
-  start limit locks `starts-<hash>`, which is no session's row.
+  store whose `withLock` holds across processes. Add `withStartLock(ref, fn)` for the
+  start limit to hold when starts arrive together.
 - **One ref, one identity.** A live participant's `ref` with another `actingFor`
   answers `409 cowork.denied.ref-in-use` on every operation and on channel auth.
 - **A misspelt `consent`, `routing`, `control.mode` or `control.scope` throws**, which
-  the handlers answer as `500 cowork.host.error`.
+  the handlers answer as `500 cowork.host.error`. Pass `onError` to hear why, and check
+  `doctor()`.
+- **A limits rule without `kinds` covers only `visit`, `scroll`, `field`, `focus`, `click`
+  and `submit`.** Name `app`, `cursor`, `activity` or `control` to cover those.
+- **Leave before switching account.** A person whose `actingFor` changes while in a session
+  is refused until the old participant leaves or expires.
 - **A failed `broadcast` does not fail the request**, because the change is already
   saved. Pass `onBroadcastFailed` to hear of it.
 - **`app` payloads are untrusted data** for you to validate. In `direct` routing,

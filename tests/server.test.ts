@@ -77,6 +77,7 @@ describe("default deny, end to end", () => {
     expect(bare.doctor()).toEqual({
       ok: false,
       unbound: ["identify", "members", "authorize", "config"],
+      config: "not checked",
       middleware: [
         "membership",
         "authorize",

@@ -87,6 +87,7 @@ Handlers: `start`, `request`, `activate`, `join`, `consent`, `leave`, `end`, `fo
 | `middleware` | list, or `(defaults) => list` | the default stack |
 | `store` | `CoworkStore` | `memoryStore()` (one process) |
 | `onBroadcastFailed` | `({ channel, event, session, reason }) => void` | one `console.warn` per failure |
+| `onError` | `(error) => void`: why a request answered `500 cowork.host.error` | one `console.error` per error |
 
 Abilities asked: `start`, `request`, `activate`, `join`, `end`, `follow`, `drive`,
 `intent:<kind>`, `view:<ref>`. Only `true` or `{ allow: true }` allows.
@@ -113,12 +114,27 @@ example a signed guest token you issued); there is no guest concept here.
 Every limit is configurable. `rank` may be a map or a function of the ref. A `control`
 without a `mode` is `baton`. A `consent`, `routing`, `control.mode` or `control.scope` that
 is none of its values throws, so the server answers `500 cowork.host.error` rather than
-run with a weaker rule than you meant.
+run with a weaker rule than you meant, and `onError` gets the message. `doctor()` checks
+the config on a sample session. `leave` and `heartbeat` work whatever the config says.
 
 `size.appBytes` measures an `app` payload and `size.intentBytes` everything else in the
 intent. A participant's `route` is kept up to 2048 characters; a longer one, or one that
 is not a same-origin path, becomes `/`. In globs `*` is any run of characters and
-everything else is literal.
+everything else is literal. An intent nests at most 62 levels (422), as in PHP.
+
+**What a rule covers.** A rule without `kinds` covers the kinds that act on a view: `visit`,
+`scroll`, `field`, `focus`, `click` and `submit`. It never covers `app`, `cursor`,
+`activity` or `control`: name one of those in `kinds` and the rule applies to it, `allow`
+rules too. `handles` reads an activity's handle and a cursor's anchor. `routes` reads where
+a visit goes, where a cursor is, and otherwise the page of the view, or of the sender when
+there is no view.
+
+**How `routes` compares.** A path and its escaped spelling are one path, so `/admin*` also
+covers `/%61dmin`; `%2F` counts as `/` and `//` as `/`. The case of letters counts: `/Admin`
+is another path. If your server ignores case, list both. A visit to a path with a `.` or
+`..` part, escaped or not, is refused (`cowork.denied.origin`, 422), because a browser opens
+another page than the one written. Rules are for the shared view: your own server still
+decides who may load a page.
 
 ## The pipeline
 
@@ -159,7 +175,7 @@ higher rank blocks a lower one only for intents into the view it acted on. With
 `scope: "session"`, a higher rank's intent on ANY view blocks every lower rank's view
 intents on every view until `idleMs` after its latest one: the mode for mirrored co-work
 (mutual follow plus shared fields), where each person writes only their own view.
-Presence intents (cursor, activity) are never blocked.
+Presence intents (cursor, activity) are never blocked by control.
 
 ### Presence intents: cursors and field activity through the server
 
@@ -182,7 +198,12 @@ the ordinary intent budget. The browser picks the path with agent-integrations'
 Pusher, which stamp senders.
 
 Channels: `presence-cowork.session.{id}` (membership and cursors; the member payload
-comes from the server), `private-cowork.participant.{ref}` (requests and activations).
+comes from the server), and `participantChannel(ref)`, the participant's own, where the
+starter of a requested session hears that it is live. `start` and `request` answer with its
+name as `channel`: use that rather than building it. It is `private-cowork.participant.`
+and the ref, with every character other than letters, digits and `_@,.;-` written as `=` and
+hex (`user:1` is `user=3A1`). A hosted Pusher service takes channel names up to 164
+characters, so keep refs shorter than that there.
 
 ### One ref, one identity
 
@@ -195,6 +216,15 @@ participant's name: `join`, `activate`, `consent`, `follow`, `leave`, `end`, `he
 every intent and the session's channel. Before this check, two browsers sharing one ref silently became one
 participant: one person shown, each one's writes skipped as its own, nobody ranked above
 anybody. The same person in a second tab (same `ref`, same `actingFor`) is allowed.
+
+Two things are not refused, and are safe: reading the session (`sync`) changes nothing and
+asks `members` about the caller as they are now, `actingFor` included; and the participant's
+own private channel belongs to the `ref`, which is the same person, and only carries the id
+of a session they asked for, which `members` still guards.
+
+**Leave before switching account.** Someone whose `actingFor` changes during a session is a
+second identity from then on: call `leave` before the switch, or they get this 409 until the
+old participant expires.
 
 ### Live presence and expiry
 
@@ -234,9 +264,8 @@ the session ends; reach your `app` handler with an oversized or rate-exceeding p
 pipeline, and a peer can forge frames under its own socket. `app` payloads are untrusted
 data for you to validate. In `free` control there is only last-writer-wins. The shipped
 `memoryStore()` serialises per process only; a multi-process host needs a store whose
-`withLock` holds across processes. Its key is a session id, or `starts-<hash>` while a
-starter's starts are counted, so lock the key itself: a lock on the session's row holds
-nothing when there is no row.
+`withLock` holds across processes. Give it `withStartLock(ref, fn)` too: without it, starts
+by one person that arrive together may pass `rate.startsPerMinute`.
 
 ## License
 
